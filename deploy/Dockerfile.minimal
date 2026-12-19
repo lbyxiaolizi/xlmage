@@ -2,16 +2,13 @@
 # =============================================================================
 # xlmage minimal 镜像多阶段构建模板（对应 docs/design.md 第 1.3 / 3.4 / 8.2 / 10.3 节）
 #
-# ⚠️ 构建状态说明：未执行构建验证，待 M4 联合实测。
-#   原因：
-#   1. 当前仓库处于 M0 脚手架阶段，xlmage-web / xlmage-hasher-wasm / xlmage-bin
-#      尚未完成全部业务与 CLI（如 keygen / init / serve / healthcheck）实现；
-#   2. PoC #3（Cargo.lock）发现 opendal 0.60.0 要求 rustc >= 1.95（高于 sqlx 0.9.1 的 1.94），
-#      且 reqwest 0.13.5 默认 rustls 拉入 aws-lc-sys，与 sqlx 的 ring 并存——待 PoC #1 / M4
-#      验证 musl 下 C 依赖编译链接（可能需按需调整 CC_*/CFLAGS 或统一 rustls provider）及最终镜像体积
-#      （目标参考 ~15–35 MB）；
-#   3. 构建机/CI 须联网拉取 crates.io 依赖与 Trunk/wasm-bindgen 工具，或预置缓存；
-#      TRUNK_VERSION（0.22.2，2026 年 crates.io 最新版）与基础镜像标签待 M4 构建时复核/锁 digest。
+# ⚠️ 构建状态说明：未在本机实际执行 `docker build`（仅完成静态核对）。
+#   注意事项：
+#   1. PoC #3（Cargo.lock）发现 opendal 0.60.0 要求 rustc >= 1.95（高于 sqlx 0.9.1 的 1.94），
+#      且 reqwest 0.13.5 默认 rustls 拉入 aws-lc-sys，与 sqlx 的 ring 并存——首次 Docker build
+#      需实测 musl 下 C 依赖编译链接（可能需调整 CC_*/CFLAGS 或统一 rustls provider）及镜像体积；
+#   2. 构建机/CI 须联网拉取 crates.io 依赖与 Trunk/wasm-bindgen 工具，或预置缓存；
+#      TRUNK_VERSION（0.22.2）与基础镜像标签可按需锁定 digest。
 #
 # 构建命令参考（在仓库根目录执行，支持 linux/amd64 与 linux/arm64）：
 #   docker build -f deploy/Dockerfile.minimal -t xlmage:minimal .
@@ -22,7 +19,7 @@
 # =============================================================================
 
 # -----------------------------------------------------------------------------
-# Stage 1：构建 Rust/WASM 前端（/admin Leptos 0.8 CSR）与独立 blake3 Worker
+# Stage 1：构建 Rust/WASM 前端（根路径 / 前台门户 + /admin 管理台）与独立 blake3 Worker
 # -----------------------------------------------------------------------------
 FROM --platform=$BUILDPLATFORM rust:1.95-slim-bookworm AS wasm-builder
 
@@ -35,10 +32,12 @@ RUN set -eux; \
         binaryen \
         ca-certificates \
         curl \
-        pkg-config; \
+        openssl \
+        pkg-config \
+        python3; \
     rm -rf /var/lib/apt/lists/*; \
     rustup target add wasm32-unknown-unknown; \
-    # M4 联合实测时可改为校验 SHA256 后直接下载预编译 trunk / wasm-bindgen 二进制以加速 CI
+    # CI 可改为校验 SHA256 后直接下载预编译 trunk / wasm-bindgen 二进制以加速构建
     cargo install --locked trunk --version "${TRUNK_VERSION}"; \
     cargo install --locked wasm-bindgen-cli --version "${WASM_BINDGEN_VERSION}"
 
@@ -48,13 +47,14 @@ WORKDIR /src
 COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
 COPY crates ./crates
 
-# 1. 构建 /admin 管理台（Leptos 0.8 CSR），输出到 crates/xlmage-web/dist/
-#    注：Trunk 构建默认清空 dist/，须先于独立的 xlmage-hasher-wasm 执行。
+# 1. 构建根路径 / 门户与 /admin 管理台（Leptos 0.8 CSR，public_url = "/"），输出到 crates/xlmage-web/dist/
+#    注：Trunk post_build 钩子 externalize-boot.sh 依赖 openssl 与 python3 完成脚本外置、
+#        snippets/?v=<sha256_16> 缓存穿透及 SRI 刷新；Trunk 构建默认清空 dist/（preserve = ["hasher"]），
+#        仍建议先于独立的 xlmage-hasher-wasm 产物拷贝执行。
 WORKDIR /src/crates/xlmage-web
 RUN RUSTFLAGS="--cfg=erase_components" trunk build --release
 
-# 2. 构建独立单线程 blake3 秒传预检 Worker（xlmage-hasher-wasm）
-#    严禁误编入 /admin 主 WASM 包；M4 若改为 Trunk data-type="worker" 集成，可合并至上一步。
+# 2. 构建独立单线程 blake3 秒传预检 Worker（xlmage-hasher-wasm）并平铺拷入 dist/hasher/
 WORKDIR /src
 RUN set -eux; \
     cargo build --release --locked --target wasm32-unknown-unknown -p xlmage-hasher-wasm; \
@@ -63,8 +63,13 @@ RUN set -eux; \
         --out-dir crates/xlmage-web/dist/hasher \
         target/wasm32-unknown-unknown/release/xlmage_hasher_wasm.wasm; \
     wasm-opt -Oz \
+        --enable-bulk-memory-opt \
+        --enable-nontrapping-float-to-int \
+        --enable-sign-ext \
+        --enable-mutable-globals \
         crates/xlmage-web/dist/hasher/xlmage_hasher_wasm_bg.wasm \
-        -o crates/xlmage-web/dist/hasher/xlmage_hasher_wasm_bg.wasm
+        -o crates/xlmage-web/dist/hasher/xlmage_hasher_wasm_bg.wasm; \
+    cp crates/xlmage-hasher-wasm/worker.js crates/xlmage-web/dist/hasher/worker.js
 
 # -----------------------------------------------------------------------------
 # Stage 2：musl 静态编译后端单二进制（含 mimalloc 与 rust-embed 前端产物）
@@ -150,13 +155,9 @@ WORKDIR /data
 VOLUME ["/data"]
 EXPOSE 8080
 
-# 健康检查说明：
-#   scratch 镜像不含 shell / curl / wget，因此此处暂未启用 CMD-SHELL HEALTHCHECK。
-#   推荐方案（待 M3/M4 在 xlmage-bin 实现子命令后取消注释）：
-#     HEALTHCHECK --interval=30s --timeout=3s --start-period=10s --retries=3 \
-#       CMD ["/usr/local/bin/xlmage", "healthcheck"]
-#   备选方案：若改用 alpine 运行时镜像，可使用 wget -qO- http://127.0.0.1:8080/healthz 探针。
-#   服务端探针端点：GET /healthz（存活，200）与 GET /readyz（DB 连通性，SELECT 1，异常 503）。
+# 健康检查：使用内置无依赖 HTTP 探针子命令（默认探测 http://127.0.0.1:8080/readyz）
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+    CMD ["/usr/local/bin/xlmage", "healthcheck"]
 
 ENTRYPOINT ["/usr/local/bin/xlmage"]
 CMD ["serve"]
