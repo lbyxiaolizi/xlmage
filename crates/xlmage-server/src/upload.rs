@@ -1,0 +1,870 @@
+//! Primary upload pipeline (`POST /api/v1/upload`) and read-only precheck
+//! (`POST /api/v1/upload/precheck`), strictly implementing `docs/design.md` section 6.1.
+
+use std::path::PathBuf;
+use std::str::FromStr;
+
+use axum::Json;
+use axum::extract::{Multipart, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use bytes::Bytes;
+use sha2::{Digest, Sha256};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use xlmage_core::security::{
+    KeyTemplateContext, generate_object_uuid, generate_opaque_token, generate_short_id,
+    hex_encode_lower, render_key_template, sha256_hex,
+};
+use xlmage_core::{
+    CoreError, JobPayload, NewImageRecord, NewJob, NewStorageObject, ProcessImageOptions,
+    PutObjectRequest, RateLimitDecision, RateLimitQuota, RoleGroup, StorageStrategy, now_utc_ms,
+};
+use xlmage_shared::{
+    ApiResponse, DEFAULT_SHORT_ID_LEN, ImageState, ImageVisibility, Permission, ShortId,
+    UploadDataDto, UploadPrecheckRequest, UploadPrecheckResponse, format_timestamp_rfc3339,
+    is_svg_mime, sanitize_display_filename,
+};
+
+use crate::auth::{AuthContext, load_guest_group, require_auth_mut, resolve_optional_auth};
+use crate::error::{AppError, trace_id_from_ext};
+use crate::middleware::ClientIp;
+use crate::state::AppState;
+use crate::urls::{
+    build_image_links, image_delete_url, image_primary_url, image_variant_url, image_viewer_url,
+};
+
+const MAX_SNIFF_HEADER_BYTES: usize = 64 * 1024;
+const MAX_EXPIRES_IN_SECONDS: u64 = 10 * 365 * 24 * 3600; // 10 years
+
+/// RAII guard guaranteeing temporary upload files are deleted on every exit path.
+struct TempFileGuard {
+    path: PathBuf,
+}
+
+impl TempFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path }
+    }
+
+    async fn cleanup(self) {
+        let path = self.path.clone();
+        drop(self);
+        let _ = tokio::fs::remove_file(path).await;
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+struct StagedUpload {
+    temp_guard: TempFileGuard,
+    original_filename: String,
+    size_bytes: u64,
+    blake3_hex: String,
+    sha256_hex: String,
+}
+
+#[derive(Default)]
+struct UploadFormFields {
+    strategy_id: Option<i64>,
+    album_id: Option<ShortId>,
+    visibility: Option<ImageVisibility>,
+    expires_in_seconds: Option<u64>,
+}
+
+/// `POST /api/v1/upload` — streaming multipart upload with magic sniffing, SVG quarantine,
+/// bomb limits, EXIF orientation + strip, per-tenant dedup, storage persistence, and async variants.
+pub async fn upload_image(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    ext: axum::http::Extensions,
+    multipart: Multipart,
+) -> Response {
+    let trace_id = trace_id_from_ext(&ext);
+    let instance = "/api/v1/upload";
+    let client_ip = ext
+        .get::<ClientIp>()
+        .map(|c| c.0.to_string())
+        .unwrap_or_else(|| "unknown".to_string());
+
+    match execute_upload(&state, &headers, &client_ip, multipart, instance, &trace_id, false).await {
+        Ok(data) => (
+            StatusCode::CREATED,
+            Json(ApiResponse::ok("uploaded", data)),
+        )
+            .into_response(),
+        Err(err) => err.into_response(),
+    }
+}
+
+/// Core streaming upload pipeline shared by `POST /api/v1/upload` and zero-JS guest form `POST /upload`.
+///
+/// When `guest_only` is `true`, all authentication headers/cookies and override form fields
+/// (`strategy_id`, `album_id`, `visibility`, `expires_in_seconds`) are ignored so the upload
+/// runs strictly under the guest role group (`id = 0`) policy with no CSRF bypass or elevation.
+/// When `auth.is_none()` on `POST /api/v1/upload`, `visibility` is forced to `Public` and
+/// `strategy_id`/`album_id` are ignored while `expires_in_seconds` remains supported for TTL.
+pub(crate) async fn execute_upload(
+    state: &AppState,
+    headers: &HeaderMap,
+    client_ip: &str,
+    mut multipart: Multipart,
+    instance: &str,
+    trace_id: &str,
+    guest_only: bool,
+) -> Result<UploadDataDto, AppError> {
+    // Step 1: Authentication & role group resolution.
+    let auth: Option<AuthContext> = if guest_only {
+        None
+    } else {
+        resolve_optional_auth(state, headers)
+            .await
+            .map_err(|err| AppError::from_core(err, instance, trace_id))?
+    };
+
+    let group: RoleGroup = if let Some(ref a) = auth {
+        a.verify_csrf_if_session(headers)
+            .map_err(|err| AppError::from_core(err, instance, trace_id))?;
+        a.require_permission(Permission::Upload)
+            .map_err(|err| AppError::from_core(err, instance, trace_id))?;
+        if !a.group.can_upload {
+            return Err(AppError::from_core(
+                CoreError::Forbidden("upload is disabled for your role group".to_string()),
+                instance,
+                trace_id,
+            ));
+        }
+        a.group.clone()
+    } else {
+        let guest = load_guest_group(state)
+            .await
+            .map_err(|err| AppError::from_core(err, instance, trace_id))?;
+        if !guest.can_upload {
+            return Err(AppError::from_core(
+                CoreError::GuestUploadDisabled,
+                instance,
+                trace_id,
+            ));
+        }
+        guest
+    };
+
+    // Step 2: Rate limit & concurrency guard.
+    let rl_key = match &auth {
+        Some(a) => format!("upload:user:{}", a.user.id),
+        None => format!("upload:ip:{client_ip}"),
+    };
+    let quota = RateLimitQuota::from_role_group(&group.config());
+    if let RateLimitDecision::Limited {
+        retry_after_secs, ..
+    } = state.rate_limiter.check(&rl_key, quota)
+    {
+        return Err(AppError::rate_limited(retry_after_secs, instance, trace_id));
+    }
+
+    let Some(_concurrency_permit) = state.try_acquire_upload_permit(&group) else {
+        return Err(AppError::rate_limited(2, instance, trace_id));
+    };
+
+    let max_bytes =
+        (group.max_file_bytes.max(1) as u64).min(state.config.server.global_max_body_bytes);
+
+    // Step 3: Stream multipart fields into a UUID-named temp file while computing BLAKE3 + SHA-256.
+    let mut staged: Option<StagedUpload> = None;
+    let mut form = UploadFormFields::default();
+
+    loop {
+        let field = match multipart.next_field().await {
+            Ok(Some(f)) => f,
+            Ok(None) => break,
+            Err(err) => {
+                let msg = err.body_text();
+                if msg.to_ascii_lowercase().contains("length limit") {
+                    return Err(AppError::from_core(
+                        CoreError::FileTooLarge {
+                            actual: max_bytes.saturating_add(1),
+                            limit: max_bytes,
+                        },
+                        instance,
+                        trace_id,
+                    ));
+                }
+                return Err(AppError::from_core(
+                    CoreError::InvalidRequest(format!("invalid multipart payload: {msg}")),
+                    instance,
+                    trace_id,
+                ));
+            }
+        };
+
+        let name = field.name().unwrap_or("").to_string();
+        match name.as_str() {
+            "file" | "image" | "smfile" => {
+                if staged.is_some() {
+                    return Err(AppError::from_core(
+                        CoreError::InvalidRequest("only one file field is permitted".to_string()),
+                        instance,
+                        trace_id,
+                    ));
+                }
+                let raw_filename = field.file_name().unwrap_or("image").to_string();
+                let safe_filename = sanitize_display_filename(&raw_filename);
+                let s = stream_field_to_temp(state, field, safe_filename, max_bytes)
+                    .await
+                    .map_err(|err| AppError::from_core(err, instance, trace_id))?;
+                staged = Some(s);
+            }
+            "strategy_id" if !guest_only && auth.is_some() => {
+                let txt = field.text().await.unwrap_or_default();
+                let trimmed = txt.trim();
+                if !trimmed.is_empty() {
+                    match trimmed.parse::<i64>() {
+                        Ok(id) => form.strategy_id = Some(id),
+                        Err(_) => {
+                            return Err(AppError::from_core(
+                                CoreError::InvalidStrategy(
+                                    "strategy_id must be an integer".to_string(),
+                                ),
+                                instance,
+                                trace_id,
+                            ));
+                        }
+                    }
+                }
+            }
+            "album_id" if !guest_only && auth.is_some() => {
+                let txt = field.text().await.unwrap_or_default();
+                let trimmed = txt.trim();
+                if !trimmed.is_empty() {
+                    let id = ShortId::parse(trimmed)
+                        .map_err(|e| AppError::from_core(CoreError::from(e), instance, trace_id))?;
+                    form.album_id = Some(id);
+                }
+            }
+            "visibility" if !guest_only && auth.is_some() => {
+                let txt = field.text().await.unwrap_or_default();
+                let trimmed = txt.trim();
+                if !trimmed.is_empty() {
+                    let vis = ImageVisibility::from_str(trimmed)
+                        .map_err(|e| AppError::from_core(CoreError::from(e), instance, trace_id))?;
+                    form.visibility = Some(vis);
+                }
+            }
+            "expires_in_seconds" if !guest_only => {
+                let txt = field.text().await.unwrap_or_default();
+                let trimmed = txt.trim();
+                if !trimmed.is_empty() {
+                    match trimmed.parse::<u64>() {
+                        Ok(secs) if secs > 0 && secs <= MAX_EXPIRES_IN_SECONDS => {
+                            form.expires_in_seconds = Some(secs);
+                        }
+                        _ => {
+                            return Err(AppError::from_core(
+                                CoreError::InvalidRequest(
+                                    "expires_in_seconds must be a positive integer (max 10 years)"
+                                        .to_string(),
+                                ),
+                                instance,
+                                trace_id,
+                            ));
+                        }
+                    }
+                }
+            }
+            _ => {
+                // Ignore unknown metadata fields safely without buffering indefinitely.
+            }
+        }
+    }
+
+    let Some(staged) = staged else {
+        return Err(AppError::from_core(
+            CoreError::InvalidRequest(
+                "missing file field (expected 'file', 'image', or 'smfile')".to_string(),
+            ),
+            instance,
+            trace_id,
+        ));
+    };
+
+    let visibility = if auth.is_some() {
+        form.visibility.unwrap_or(ImageVisibility::Public)
+    } else {
+        ImageVisibility::Public
+    };
+    if !visibility.is_mvp_db_supported() {
+        staged.temp_guard.cleanup().await;
+        return Err(AppError::from_core(
+            CoreError::InvalidRequest("visibility 'unlisted' is not supported in MVP".to_string()),
+            instance,
+            trace_id,
+        ));
+    }
+
+    let strategy = match resolve_group_strategy(state, group.id, form.strategy_id).await {
+        Ok(s) => s,
+        Err(err) => {
+            staged.temp_guard.cleanup().await;
+            return Err(AppError::from_core(err, instance, trace_id));
+        }
+    };
+
+    // Validate optional album ownership before doing image processing / storage writes.
+    let target_album = match form.album_id {
+        Some(ref album_short_id) => {
+            let Some(ref a) = auth else {
+                staged.temp_guard.cleanup().await;
+                return Err(AppError::from_core(
+                    CoreError::Forbidden(
+                        "authentication required to upload into an album".to_string(),
+                    ),
+                    instance,
+                    trace_id,
+                ));
+            };
+            let album = match state.repos.albums.find_by_short_id(album_short_id.as_str()).await {
+                Ok(Some(alb)) => alb,
+                Ok(None) => {
+                    staged.temp_guard.cleanup().await;
+                    return Err(AppError::from_core(
+                        CoreError::NotFound("album not found".to_string()),
+                        instance,
+                        trace_id,
+                    ));
+                }
+                Err(err) => {
+                    staged.temp_guard.cleanup().await;
+                    return Err(AppError::from_core(err, instance, trace_id));
+                }
+            };
+            if !a.is_admin() && album.owner_id != a.user.id {
+                staged.temp_guard.cleanup().await;
+                return Err(AppError::from_core(
+                    CoreError::NotFound("album not found".to_string()),
+                    instance,
+                    trace_id,
+                ));
+            }
+            Some(album)
+        }
+        None => None,
+    };
+
+    complete_staged_upload(
+        state,
+        staged,
+        auth.as_ref(),
+        &group,
+        &strategy,
+        visibility,
+        form.expires_in_seconds,
+        target_album.as_ref().map(|a| a.id),
+        client_ip,
+    )
+    .await
+    .map_err(|err| AppError::from_core(err, instance, trace_id))
+}
+
+async fn stream_field_to_temp(
+    state: &AppState,
+    mut field: axum::extract::multipart::Field<'_>,
+    original_filename: String,
+    max_bytes: u64,
+) -> Result<StagedUpload, CoreError> {
+    let temp_path = state
+        .config
+        .media
+        .temp_dir
+        .join(format!("{}.upload", generate_object_uuid()));
+    let guard = TempFileGuard::new(temp_path.clone());
+
+    let mut file = tokio::fs::File::create(&temp_path).await.map_err(|e| {
+        CoreError::Internal(format!("failed to create upload temp file: {e}"))
+    })?;
+    let mut blake3_hasher = blake3::Hasher::new();
+    let mut sha256_hasher = Sha256::new();
+    let mut total: u64 = 0;
+
+    while let Some(chunk) = field.chunk().await.map_err(|e| {
+        CoreError::InvalidRequest(format!("failed reading upload stream: {}", e.body_text()))
+    })? {
+        total = total.saturating_add(chunk.len() as u64);
+        if total > max_bytes {
+            drop(file);
+            guard.cleanup().await;
+            return Err(CoreError::FileTooLarge {
+                actual: total,
+                limit: max_bytes,
+            });
+        }
+        blake3_hasher.update(&chunk);
+        sha256_hasher.update(&chunk);
+        file.write_all(&chunk).await.map_err(|e| {
+            CoreError::Internal(format!("failed writing upload temp file: {e}"))
+        })?;
+    }
+
+    file.flush().await.map_err(|e| {
+        CoreError::Internal(format!("failed flushing upload temp file: {e}"))
+    })?;
+    drop(file);
+
+    if total == 0 {
+        guard.cleanup().await;
+        return Err(CoreError::InvalidRequest("uploaded file is empty".to_string()));
+    }
+
+    let b3 = blake3_hasher.finalize().to_hex().to_string();
+    let s256 = hex_encode_lower(sha256_hasher.finalize().as_slice());
+
+    Ok(StagedUpload {
+        temp_guard: guard,
+        original_filename,
+        size_bytes: total,
+        blake3_hex: b3,
+        sha256_hex: s256,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn complete_staged_upload(
+    state: &AppState,
+    staged: StagedUpload,
+    auth: Option<&AuthContext>,
+    group: &RoleGroup,
+    strategy: &StorageStrategy,
+    visibility: ImageVisibility,
+    expires_in_seconds: Option<u64>,
+    album_db_id: Option<i64>,
+    client_ip: &str,
+) -> Result<UploadDataDto, CoreError> {
+    let settings = state.system_settings().await?;
+
+    // Step 4: Magic-byte sniffing from leading 64 KiB (never trust client Content-Type).
+    let mut header_buf = vec![0u8; MAX_SNIFF_HEADER_BYTES.min(staged.size_bytes as usize)];
+    {
+        let mut f = tokio::fs::File::open(&staged.temp_guard.path)
+            .await
+            .map_err(|e| CoreError::Internal(format!("failed reopening temp file: {e}")))?;
+        let n = f
+            .read(&mut header_buf)
+            .await
+            .map_err(|e| CoreError::Internal(format!("failed reading temp file header: {e}")))?;
+        header_buf.truncate(n);
+    }
+
+    let detected = state.media.detect_media(&header_buf)?;
+    if is_svg_mime(&detected.mime) && !settings.allow_svg_upload {
+        staged.temp_guard.cleanup().await;
+        return Err(CoreError::MimeNotAllowed(
+            "Magic byte sniffing detected 'image/svg+xml', which is disallowed by policy."
+                .to_string(),
+        ));
+    }
+    if !group.config().allows_mime(&detected.mime) {
+        staged.temp_guard.cleanup().await;
+        return Err(CoreError::MimeNotAllowed(format!(
+            "MIME type '{}' is not allowed for this role group",
+            detected.mime
+        )));
+    }
+
+    // Load staged bytes (already bounded by group.max_file_bytes <= global_max_body_bytes).
+    let raw_bytes = Bytes::from(
+        tokio::fs::read(&staged.temp_guard.path)
+            .await
+            .map_err(|e| CoreError::Internal(format!("failed reading temp upload: {e}")))?,
+    );
+    let temp_guard = staged.temp_guard;
+
+    // Step 5 & Step 6: Validate dimensions & normalize (EXIF orientation BEFORE strip, keep animations).
+    let is_svg = is_svg_mime(&detected.mime);
+    let is_avif = detected.mime == "image/avif";
+    let (final_bytes, final_mime, final_ext, width, height, is_animated, final_blake3, final_sha256, enqueue_variants) =
+        if is_svg || is_avif {
+            // SVG is sandboxed as attachment; AVIF decoder isn't compiled into the MVP `image` crate.
+            (
+                raw_bytes,
+                detected.mime,
+                detected.ext,
+                None,
+                None,
+                false,
+                staged.blake3_hex,
+                staged.sha256_hex,
+                false,
+            )
+        } else {
+            // Re-run detection on full bytes so animated PNG/WebP/GIF markers beyond 64 KiB are caught.
+            let full_detected = state.media.detect_media(&raw_bytes)?;
+            let _dims = state.media.probe_dimensions(&raw_bytes, &state.media_limits)?;
+            let processed = state
+                .media
+                .process_upload(
+                    raw_bytes,
+                    ProcessImageOptions {
+                        strip_exif: group.strip_exif,
+                        save_format: group.save_format,
+                        save_quality: group.save_quality,
+                        is_animated: full_detected.is_animated,
+                        limits: state.media_limits,
+                    },
+                )
+                .await?;
+            (
+                processed.bytes,
+                processed.mime,
+                processed.ext,
+                Some(processed.width),
+                Some(processed.height),
+                full_detected.is_animated,
+                processed.blake3,
+                processed.sha256,
+                true,
+            )
+        };
+
+    // Temp file is no longer needed once bytes are safely in memory.
+    temp_guard.cleanup().await;
+
+    let now_ms = now_utc_ms();
+    let expires_at = expires_in_seconds.map(|s| now_ms.saturating_add((s as i64).saturating_mul(1_000)));
+    let owner_id = auth.map(|a| a.user.id);
+    let short_id = generate_short_id(DEFAULT_SHORT_ID_LEN)?;
+    let delete_token = generate_opaque_token("del_", 32)?;
+    let delete_token_hash = sha256_hex(delete_token.as_bytes());
+    let final_size = final_bytes.len() as u64;
+
+    let backend = state.storage.get(strategy.id).ok_or_else(|| {
+        CoreError::Storage(format!("storage strategy {} is not loaded", strategy.id))
+    })?;
+
+    // Steps 7-9: Tenant-scoped dedup with race retry loop.
+    let mut deduplicated = false;
+    let mut created_image = None;
+
+    for attempt in 0..2 {
+        // Step 7: Per-tenant dedup lookup (NEVER for guests where owner_id is None).
+        if let Some(uid) = owner_id
+            && let Some(existing) = state
+                .repos
+                .storage_objects
+                .find_active_by_dedup(uid, strategy.id, &final_blake3)
+                .await?
+        {
+            let img_rec = NewImageRecord {
+                short_id: short_id.clone(),
+                object_id: existing.id,
+                owner_id,
+                original_filename: staged.original_filename.clone(),
+                visibility,
+                state: ImageState::Active,
+                delete_token_hash: Some(delete_token_hash.clone()),
+                expires_at,
+                now_ms,
+            };
+            // Atomic ref_count bump guarded by state = 'active' and rows_affected == 1.
+            if let Some(inserted) = state
+                .repos
+                .images
+                .create_deduplicated_image(existing.id, img_rec, now_ms)
+                .await?
+            {
+                deduplicated = true;
+                created_image = Some(inserted);
+                break;
+            }
+            // Race: object transitioned to 'deleting' concurrently; fall through to Step 8.
+        }
+
+        // Step 8: Render safe object key (always contains {uuid}) and upload to object storage.
+        let object_key = render_key_template(
+            &strategy.key_template,
+            &KeyTemplateContext {
+                timestamp_ms: now_ms,
+                uuid: generate_object_uuid(),
+                ext: final_ext.clone(),
+                blake3_hex: Some(final_blake3.clone()),
+            },
+        )?;
+
+        let cache_control = if visibility == ImageVisibility::Public {
+            Some("public, max-age=31536000, immutable".to_string())
+        } else {
+            Some("private, no-store".to_string())
+        };
+        let put_req = PutObjectRequest {
+            key: object_key.clone(),
+            content_type: final_mime.clone(),
+            cache_control,
+            content_length: Some(final_size),
+        };
+        backend.put_bytes(put_req, final_bytes.clone()).await?;
+
+        // Step 9: DB transaction inserting storage_objects + images + optional generate_variants job.
+        let new_obj = NewStorageObject {
+            owner_id,
+            strategy_id: strategy.id,
+            object_key: object_key.clone(),
+            blake3: final_blake3.clone(),
+            sha256: final_sha256.clone(),
+            size_bytes: final_size as i64,
+            mime: final_mime.clone(),
+            width: width.map(|w| w as i32),
+            height: height.map(|h| h as i32),
+            is_animated,
+            now_ms,
+        };
+        let new_img = NewImageRecord {
+            short_id: short_id.clone(),
+            object_id: 0, // populated inside create_with_new_object
+            owner_id,
+            original_filename: staged.original_filename.clone(),
+            visibility,
+            state: ImageState::Active,
+            delete_token_hash: Some(delete_token_hash.clone()),
+            expires_at,
+            now_ms,
+        };
+        let variant_job = if enqueue_variants {
+            Some(NewJob::from_payload(
+                &JobPayload::GenerateVariants { object_id: 0 },
+                5,
+                now_ms,
+                now_ms,
+            ))
+        } else {
+            None
+        };
+
+        match state
+            .repos
+            .images
+            .create_with_new_object(new_obj, new_img, variant_job)
+            .await
+        {
+            Ok((_obj, img, _job)) => {
+                created_image = Some(img);
+                break;
+            }
+            Err(CoreError::Conflict(_)) if attempt == 0 => {
+                // Concurrent dedup unique-index race: safely delete our redundant UUID-keyed object and retry Step 7.
+                if let Err(del_err) = backend.delete(&object_key).await {
+                    tracing::warn!(error = %del_err, "failed removing redundant object after dedup conflict");
+                }
+                continue;
+            }
+            Err(err) => {
+                if let Err(del_err) = backend.delete(&object_key).await {
+                    tracing::warn!(error = %del_err, "failed rolling back object after DB error");
+                }
+                return Err(err);
+            }
+        }
+    }
+
+    let image = created_image
+        .ok_or_else(|| CoreError::Conflict("upload conflicted with concurrent deduplication".to_string()))?;
+
+    if let Some(album_id) = album_db_id {
+        state
+            .repos
+            .albums
+            .add_images(album_id, &[image.id], now_ms)
+            .await?;
+    }
+
+    state
+        .record_audit(
+            owner_id,
+            "image.upload",
+            Some("image"),
+            Some(image.short_id.as_str()),
+            Some(client_ip),
+            serde_json::json!({
+                "strategy_id": strategy.id,
+                "mime": final_mime,
+                "size": final_size,
+                "deduplicated": deduplicated,
+                "visibility": visibility.as_str(),
+            }),
+        )
+        .await;
+
+    let base = &state.config.server.public_base_url;
+    let fake_item = xlmage_core::ImageWithObject {
+        image: image.clone(),
+        object: xlmage_core::StorageObject {
+            id: image.object_id,
+            owner_id,
+            strategy_id: strategy.id,
+            object_key: String::new(),
+            blake3: final_blake3.clone(),
+            sha256: final_sha256.clone(),
+            size_bytes: final_size as i64,
+            mime: final_mime.clone(),
+            width: width.map(|w| w as i32),
+            height: height.map(|h| h as i32),
+            is_animated,
+            ref_count: 1,
+            state: xlmage_shared::StorageObjectState::Active,
+            created_at: now_ms,
+            updated_at: now_ms,
+        },
+    };
+    let (url, viewer_url, thumb_url, medium_url, del_url) = if visibility == ImageVisibility::Public {
+        // Re-fetch with object_key when strategy has CDN public_url_base.
+        let url = if strategy.public_url_base.is_some() {
+            let full = state
+                .repos
+                .images
+                .find_with_object_by_short_id(image.short_id.as_str())
+                .await?
+                .unwrap_or(fake_item);
+            image_primary_url(base, Some(strategy), &full)?
+        } else {
+            image_primary_url(base, None, &fake_item)?
+        };
+        (
+            url,
+            image_viewer_url(base, image.short_id.as_str())?,
+            image_variant_url(base, image.short_id.as_str(), "thumb")?,
+            image_variant_url(base, image.short_id.as_str(), "medium")?,
+            image_delete_url(base, &delete_token)?,
+        )
+    } else {
+        let url = image_primary_url(base, None, &fake_item)?;
+        (
+            url,
+            image_viewer_url(base, image.short_id.as_str())?,
+            image_variant_url(base, image.short_id.as_str(), "thumb")?,
+            image_variant_url(base, image.short_id.as_str(), "medium")?,
+            image_delete_url(base, &delete_token)?,
+        )
+    };
+
+    let links = build_image_links(&url, &image.original_filename);
+    Ok(UploadDataDto {
+        id: image.short_id,
+        url,
+        viewer_url,
+        thumbnail_url: thumb_url,
+        medium_url,
+        deletion_url: Some(del_url),
+        delete_hash: Some(delete_token),
+        filename: image.original_filename,
+        mime: final_mime,
+        size: final_size,
+        width,
+        height,
+        is_animated,
+        blake3: final_blake3,
+        sha256: final_sha256,
+        deduplicated,
+        visibility,
+        expires_at: expires_at.map(format_timestamp_rfc3339),
+        links,
+    })
+}
+
+/// `POST /api/v1/upload/precheck` — read-only per-tenant BLAKE3 instant-upload check.
+///
+/// Only reports hits for authenticated callers on non-mutating policies; never exposes
+/// objects belonging to other users or guests.
+pub async fn upload_precheck(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    ext: axum::http::Extensions,
+    Json(req): Json<UploadPrecheckRequest>,
+) -> Response {
+    let trace_id = trace_id_from_ext(&ext);
+    let instance = "/api/v1/upload/precheck";
+
+    let auth = match require_auth_mut(&state, &headers, Permission::Upload, instance, &trace_id).await {
+        Ok(a) => a,
+        Err(err) => return err.into_response(),
+    };
+
+    let hash_lower = req.blake3.trim().to_ascii_lowercase();
+    if hash_lower.len() != 64 || !hash_lower.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return AppError::from_core(
+            CoreError::InvalidRequest("blake3 must be a 64-character hex string".to_string()),
+            instance,
+            trace_id,
+        )
+        .into_response();
+    }
+
+    let strategy = match resolve_group_strategy(&state, auth.group.id, req.strategy_id).await {
+        Ok(s) => s,
+        Err(err) => return AppError::from_core(err, instance, trace_id).into_response(),
+    };
+
+    let policy_mutates_bytes = auth.group.policy_mutates_bytes();
+    if policy_mutates_bytes {
+        return Json(ApiResponse::ok(
+            "policy mutates uploaded bytes; direct upload required",
+            UploadPrecheckResponse {
+                hit: false,
+                policy_mutates_bytes: true,
+            },
+        ))
+        .into_response();
+    }
+
+    let hit = match state
+        .repos
+        .storage_objects
+        .find_active_by_dedup(auth.user.id, strategy.id, &hash_lower)
+        .await
+    {
+        Ok(found) => found.is_some(),
+        Err(err) => return AppError::from_core(err, instance, trace_id).into_response(),
+    };
+
+    Json(ApiResponse::ok(
+        "ok",
+        UploadPrecheckResponse {
+            hit,
+            policy_mutates_bytes: false,
+        },
+    ))
+    .into_response()
+}
+
+/// Resolves an enabled storage strategy bound to `group_id`.
+pub async fn resolve_group_strategy(
+    state: &AppState,
+    group_id: i64,
+    requested_id: Option<i64>,
+) -> Result<StorageStrategy, CoreError> {
+    let bound = state
+        .repos
+        .role_groups
+        .list_strategies_for_group(group_id)
+        .await?;
+    let enabled: Vec<StorageStrategy> = bound
+        .into_iter()
+        .map(|(s, _prio)| s)
+        .filter(|s| s.is_enabled)
+        .collect();
+
+    if let Some(target_id) = requested_id {
+        if let Some(found) = enabled.into_iter().find(|s| s.id == target_id) {
+            return Ok(found);
+        }
+        return Err(CoreError::Forbidden(
+            "requested storage strategy is not enabled or not permitted for this role group"
+                .to_string(),
+        ));
+    }
+
+    enabled.into_iter().next().ok_or_else(|| {
+        CoreError::InvalidStrategy(
+            "no enabled storage strategy is bound to this role group".to_string(),
+        )
+    })
+}

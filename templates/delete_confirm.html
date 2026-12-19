@@ -1,0 +1,255 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="robots" content="noindex, nofollow" />
+    <meta name="referrer" content="no-referrer" />
+    <title>Confirm Delete - {{ site_name }}</title>
+    <style>
+      :root {
+        color-scheme: light;
+        --color-black: #000000;
+        --color-white: #ffffff;
+        --color-red: #ff0000;
+        --color-rule: #d4d4d4;
+        --color-surface: #f0f0f0;
+        --font-sans: 'Helvetica Neue', Inter, Arial, ui-sans-serif, system-ui, sans-serif;
+      }
+
+      *, *::before, *::after {
+        box-sizing: border-box;
+      }
+
+      html, body {
+        margin: 0;
+        padding: 0;
+        background: var(--color-white);
+        color: var(--color-black);
+        font-family: var(--font-sans);
+        font-size: 15px;
+        font-weight: 400;
+        line-height: 1.5;
+        text-align: left;
+        overflow-x: clip;
+      }
+
+      .band {
+        width: 100%;
+        background: var(--color-white);
+      }
+
+      .band-rule-thick {
+        border-bottom: 2px solid var(--color-black);
+      }
+
+      .band-rule-thin {
+        border-bottom: 1px solid var(--color-black);
+      }
+
+      .inner {
+        width: 100%;
+        max-width: 1440px;
+        margin: 0 auto;
+        padding-inline: clamp(16px, 4vw, 64px);
+        text-align: left;
+      }
+
+      @media (min-width: 1920px) {
+        .inner {
+          max-width: 1600px;
+        }
+      }
+
+      .page-head-inner {
+        padding-block: 32px 24px;
+      }
+
+      .masthead {
+        display: flex;
+        flex-wrap: wrap;
+        justify-content: space-between;
+        align-items: baseline;
+        gap: 8px 24px;
+        margin-bottom: 16px;
+      }
+
+      .section-label {
+        display: inline-flex;
+        align-items: center;
+        gap: 8px;
+        font-size: 11px;
+        font-weight: 700;
+        line-height: 1.3;
+        letter-spacing: 0.08em;
+        text-transform: uppercase;
+        color: var(--color-black);
+      }
+
+      .label-num {
+        color: var(--color-red);
+        font-variant-numeric: tabular-nums;
+      }
+
+      .label-dash {
+        display: inline-block;
+        width: 24px;
+        height: 2px;
+        background: var(--color-black);
+      }
+
+      .site-tag {
+        font-size: 11px;
+        font-weight: 700;
+        line-height: 1.3;
+        letter-spacing: 0.08em;
+        text-transform: uppercase;
+        color: var(--color-black);
+      }
+
+      h1 {
+        margin: 0;
+        font-size: clamp(32px, 4vw, 56px);
+        font-weight: 700;
+        line-height: 1;
+        letter-spacing: -0.02em;
+        text-align: left;
+      }
+
+      .content-inner {
+        padding-block: 40px 64px;
+      }
+
+      .content {
+        max-width: 720px;
+        text-align: left;
+      }
+
+      .lead {
+        margin: 0 0 24px;
+        padding: 16px 24px;
+        border-left: 2px solid var(--color-red);
+        background: var(--color-surface);
+        font-size: 20px;
+        font-weight: 400;
+        line-height: 1.4;
+        overflow-wrap: anywhere;
+        word-break: break-word;
+      }
+
+      .lead strong {
+        font-weight: 700;
+      }
+
+      .lead code {
+        font-family: var(--font-sans);
+        font-weight: 700;
+        font-variant-numeric: tabular-nums;
+      }
+
+      .note {
+        margin: 0 0 32px;
+        padding-bottom: 24px;
+        border-bottom: 1px solid var(--color-black);
+        font-size: 15px;
+        font-weight: 400;
+        line-height: 1.5;
+        text-align: left;
+      }
+
+      form {
+        margin: 0;
+        text-align: left;
+      }
+
+      button {
+        display: inline-block;
+        padding: 16px 32px;
+        border: 0;
+        border-bottom: 3px solid var(--color-red);
+        border-radius: 0;
+        box-shadow: none;
+        background: var(--color-red);
+        color: var(--color-white);
+        font-family: var(--font-sans);
+        font-size: 13px;
+        font-weight: 700;
+        line-height: 1.3;
+        letter-spacing: 0.08em;
+        text-transform: uppercase;
+        cursor: pointer;
+        text-align: left;
+        transition: background-color 200ms ease, border-color 200ms ease;
+      }
+
+      button:hover {
+        background: var(--color-black);
+        border-bottom-color: var(--color-red);
+      }
+
+      button:active {
+        background: var(--color-red);
+        border-bottom-color: var(--color-black);
+      }
+
+      button:focus-visible {
+        outline: 2px solid var(--color-black);
+        outline-offset: 2px;
+      }
+
+      @media (max-width: 640px) {
+        .page-head-inner {
+          padding-block: 24px 20px;
+        }
+
+        h1 {
+          font-size: 32px;
+          line-height: 1.05;
+        }
+
+        .content-inner {
+          padding-block: 24px 48px;
+        }
+
+        .lead {
+          font-size: 15px;
+          padding: 16px;
+        }
+      }
+
+      @media (prefers-reduced-motion: reduce) {
+        *, *::before, *::after {
+          transition: none !important;
+          animation: none !important;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <header class="band band-rule-thick">
+      <div class="inner page-head-inner">
+        <div class="masthead">
+          <div class="section-label">
+            <span class="label-num">01</span>
+            <span class="label-dash" aria-hidden="true"></span>
+            <span>DESTRUCTIVE ACTION</span>
+          </div>
+          <span class="site-tag">{{ site_name }}</span>
+        </div>
+        <h1>Confirm Image Deletion</h1>
+      </div>
+    </header>
+    <main class="band band-rule-thin">
+      <div class="inner content-inner">
+        <div class="content">
+          <p class="lead">You are about to permanently delete <strong>{{ filename }}</strong> (ID: <code>{{ short_id }}</code>).</p>
+          <p class="note">Opening this page alone does not delete the image. Click the button below to confirm.</p>
+          <form method="post" action="/api/v1/images/by-token/{{ token }}/confirm">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
+            <button type="submit">Confirm Delete</button>
+          </form>
+        </div>
+      </div>
+    </main>
+  </body>
+</html>

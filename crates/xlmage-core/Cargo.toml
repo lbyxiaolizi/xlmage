@@ -1,0 +1,30 @@
+[package]
+name = "xlmage-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+# Domain layer: trait abstractions only (no sqlx, opendal, image, or axum).
+[dependencies]
+xlmage-shared.workspace = true
+async-trait.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+thiserror.workspace = true
+bytes.workspace = true
+futures-core.workspace = true
+url.workspace = true
+ipnet.workspace = true
+base64.workspace = true
+uuid = { workspace = true, features = ["v4"] }
+ulid.workspace = true
+blake3.workspace = true
+sha2.workspace = true
+hkdf.workspace = true
+chacha20poly1305.workspace = true
+argon2.workspace = true
+rand.workspace = true
+subtle.workspace = true
+zeroize.workspace = true

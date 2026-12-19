@@ -1,0 +1,15 @@
+[package]
+name = "xlmage-hasher-wasm"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+# Independent lightweight single-thread BLAKE3 worker crate (docs/design.md 8.2).
+# MUST NOT pull leptos, image, or backend dependencies.
+[dependencies]
+blake3 = { workspace = true, default-features = false, features = ["pure"] }
+wasm-bindgen.workspace = true

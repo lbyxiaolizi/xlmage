@@ -1,0 +1,4 @@
+# MSRV: check workspace Cargo.toml rust-version after crates.io resolution
+[toolchain]
+channel = "stable"
+components = ["rustfmt", "clippy"]

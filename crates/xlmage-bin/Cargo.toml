@@ -1,0 +1,40 @@
+[package]
+name = "xlmage-bin"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "xlmage"
+path = "src/main.rs"
+
+[features]
+default = ["sqlite", "postgres", "storage-s3", "storage-r2", "storage-oss", "storage-cos"]
+sqlite = ["xlmage-server/sqlite", "xlmage-db/sqlite"]
+postgres = ["xlmage-server/postgres", "xlmage-db/postgres"]
+# [V1] Reserved: mysql = ["xlmage-server/mysql", "xlmage-db/mysql"]
+storage-s3 = ["xlmage-server/storage-s3", "xlmage-storage/storage-s3"]
+storage-r2 = ["xlmage-server/storage-r2", "xlmage-storage/storage-r2"]
+storage-oss = ["xlmage-server/storage-oss", "xlmage-storage/storage-oss"]
+storage-cos = ["xlmage-server/storage-cos", "xlmage-storage/storage-cos"]
+
+[dependencies]
+xlmage-server = { workspace = true, default-features = false }
+xlmage-db = { workspace = true, default-features = false }
+xlmage-storage = { workspace = true, default-features = false }
+xlmage-core.workspace = true
+xlmage-shared.workspace = true
+clap.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+reqwest.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+
+[dev-dependencies]
+image.workspace = true
+
+[target.'cfg(target_env = "musl")'.dependencies]
+mimalloc.workspace = true

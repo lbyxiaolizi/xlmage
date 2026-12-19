@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>xlmage</title>
+    <meta name="description" content="xlmage" />
+    <link data-trunk rel="css" href="styles.css" />
+    <link data-trunk rel="rust" data-wasm-opt="z" data-wasm-opt-params="--enable-bulk-memory-opt --enable-nontrapping-float-to-int --enable-sign-ext --enable-mutable-globals --enable-reference-types" />
+  </head>
+  <body>
+    <noscript>
+      <div style="font-family: 'Helvetica Neue', Arial, sans-serif; padding: 32px; max-width: 640px; border-top: 2px solid #000; color: #000; background: #fff;">
+        <h1 style="margin: 0 0 12px; font-size: 28px; letter-spacing: -0.02em;">xlmage</h1>
+        <p style="margin: 0 0 16px; line-height: 1.5;">
+          交互式上传工作台与管理后台需要启用 JavaScript。无脚本环境仍可直接通过 <code>POST /upload</code> 上传图片，或访问 <a href="/admin/">/admin/</a> 与 <a href="/healthz">/healthz</a>。
+        </p>
+        <p style="margin: 0; font-size: 13px; color: #404040;">
+          JavaScript is required for the interactive portal and console. Headless uploads remain available via <code>POST /upload</code>.
+        </p>
+      </div>
+    </noscript>
+  </body>
+</html>

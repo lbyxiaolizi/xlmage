@@ -1,0 +1,17 @@
+pub mod admin_audit;
+pub mod admin_groups;
+pub mod admin_jobs;
+pub mod admin_settings;
+pub mod admin_strategies;
+pub mod admin_users;
+pub mod albums;
+pub mod api_docs;
+pub mod auth_pages;
+pub mod dashboard;
+pub mod explore;
+pub mod history;
+pub mod images;
+pub mod public_home;
+pub mod shares;
+pub mod tokens;
+pub mod upload;

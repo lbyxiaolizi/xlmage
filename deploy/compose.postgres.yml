@@ -1,0 +1,97 @@
+# xlmage PostgreSQL 生产部署模板（对应 docs/design.md 第 10.3 节）
+#
+# 首次启动准备（在 deploy/ 目录下执行；secrets 与 .env 中的 PG_PASS 必须完全一致，切勿提交到 Git）：
+#   cd deploy
+#   mkdir -p ./data/tmp ./secrets
+#   openssl rand -base64 32 > ./data/master.key   # 或待 CLI 完成后使用 `xlmage keygen`
+#   openssl rand -hex 24 > ./secrets/pg_password.txt
+#   chmod 600 ./data/master.key ./secrets/pg_password.txt
+#   chown -R 65532:65532 ./data
+#   cp .env.example .env && editor .env           # 填写 PUBLIC_BASE_URL 与同值 PG_PASS
+#
+# 启动命令（在 deploy/ 目录下执行，自动读取同目录 .env）：
+#   docker compose -f compose.postgres.yml up -d
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: "${POSTGRES_DB:-xlmage}"
+      POSTGRES_USER: "${POSTGRES_USER:-xlmage}"
+      POSTGRES_PASSWORD_FILE: /run/secrets/pg_password
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    secrets:
+      - pg_password
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-xlmage} -d ${POSTGRES_DB:-xlmage}"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    security_opt:
+      - no-new-privileges:true
+    # 注意：不向宿主机暴露 5432 端口，仅限 Compose 内网访问
+
+  xlmage:
+    image: ghcr.io/<org>/xlmage:minimal
+    # 本地自行构建镜像时取消注释（待 M4 联合实测 Dockerfile.minimal）：
+    # build:
+    #   context: ..
+    #   dockerfile: deploy/Dockerfile.minimal
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:8080:8080"
+    environment:
+      XLMAGE__SERVER__BIND: "0.0.0.0:8080"
+      XLMAGE__SERVER__PUBLIC_BASE_URL: "${PUBLIC_BASE_URL:-https://img.example.com}"
+      # 从同目录 .env 提供 PG_PASS（务必与 ./secrets/pg_password.txt 完全一致；若含特殊字符请先 URL 编码）。
+      # 可选改进：后续在 xlmage-bin 中支持 XLMAGE__DATABASE__PASSWORD_FILE 直接挂载 docker secret，
+      # 届时可取消下方 `secrets` 与 `XLMAGE__DATABASE__PASSWORD_FILE` 注释并从 URL 中移除密码。
+      XLMAGE__DATABASE__URL: "postgres://${POSTGRES_USER:-xlmage}:${PG_PASS:?请在 .env 设置 PG_PASS 且与 ./secrets/pg_password.txt 一致}@postgres:5432/${POSTGRES_DB:-xlmage}"
+      # XLMAGE__DATABASE__PASSWORD_FILE: "/run/secrets/pg_password"
+      XLMAGE__SECURITY__MASTER_KEY_FILE: "/data/master.key"
+      # 安全默认值：默认关闭开放注册、URL 抓取与 SVG 上传，启用安全 Cookie
+      # （游客上传 role_groups[0].can_upload 同样由数据库种子默认关闭）
+      XLMAGE__SECURITY__ALLOW_REGISTRATION: "false"
+      XLMAGE__SECURITY__ALLOW_URL_FETCH: "false"
+      XLMAGE__SECURITY__ALLOW_SVG_UPLOAD: "false"
+      XLMAGE__SECURITY__SECURE_COOKIES: "true"
+      # temp_dir 与 Local 存储根目录同在 /data 卷内，避免跨盘移动触发 EXDEV 错误
+      XLMAGE__MEDIA__TEMP_DIR: "/data/tmp"
+      # 可选：自定义日志或反向代理白名单
+      # XLMAGE__TELEMETRY__LOG_LEVEL: "info"
+      # XLMAGE__TELEMETRY__LOG_FORMAT: "json"
+    # 配合 XLMAGE__DATABASE__PASSWORD_FILE 使用（待 xlmage-bin 支持后启用）：
+    # secrets:
+    #   - pg_password
+    volumes:
+      # 宿主机 ./data 须对非 root UID/GID 65532:65532 可读写
+      - ./data:/data
+      # 可选：挂载完整配置文件（环境变量优先级高于文件）
+      # - ./xlmage.toml:/etc/xlmage/xlmage.toml:ro
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    # scratch 镜像不含 shell / curl / wget；待 M3/M4 提供 `xlmage healthcheck` 子命令后取消注释
+    # （或改用 alpine 基础镜像探测 http://127.0.0.1:8080/healthz 与 /readyz）：
+    # healthcheck:
+    #   test: ["CMD", "/usr/local/bin/xlmage", "healthcheck"]
+    #   interval: 30s
+    #   timeout: 3s
+    #   start_period: 10s
+    #   retries: 3
+
+volumes:
+  pgdata:
+
+secrets:
+  pg_password:
+    file: ./secrets/pg_password.txt

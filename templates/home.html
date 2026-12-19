@@ -1,0 +1,1709 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>{{ site_name }}</title>
+    <meta name="description" content="{{ site_description }}" />
+    <style>
+      :root {
+        color-scheme: light;
+        --color-black: #000000;
+        --color-white: #ffffff;
+        --color-red: #ff0000;
+        --color-yellow: #ffcc00;
+        --color-rule: #d4d4d4;
+        --color-surface: #f0f0f0;
+        --font-sans: 'Helvetica Neue', Inter, Arial, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif;
+        --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', 'Courier New', monospace;
+      }
+
+      *, *::before, *::after {
+        box-sizing: border-box;
+      }
+
+      html {
+        scroll-behavior: smooth;
+      }
+
+      html, body {
+        margin: 0;
+        padding: 0;
+        background: var(--color-white);
+        color: var(--color-black);
+        font-family: var(--font-sans);
+        font-size: 15px;
+        font-weight: 400;
+        line-height: 1.5;
+        text-align: left;
+        overflow-x: clip;
+      }
+
+      a {
+        color: inherit;
+      }
+
+      /* Full-width edge-to-edge architectural bands */
+      .band {
+        width: 100%;
+        background: var(--color-white);
+      }
+
+      .band-rule-thick {
+        border-bottom: 2px solid var(--color-black);
+      }
+
+      .band-rule-thin {
+        border-bottom: 1px solid var(--color-black);
+      }
+
+      .inner {
+        width: 100%;
+        max-width: 1440px;
+        margin: 0 auto;
+        padding-inline: clamp(16px, 4vw, 64px);
+        text-align: left;
+      }
+
+      @media (min-width: 1920px) {
+        .inner {
+          max-width: 1600px;
+        }
+      }
+
+      /* Reusable Swiss typography & controls */
+      .section-label {
+        display: inline-flex;
+        align-items: center;
+        gap: 10px;
+        min-width: 0;
+        max-width: 100%;
+        font-size: 11px;
+        font-weight: 700;
+        line-height: 1.3;
+        letter-spacing: 0.08em;
+        text-transform: uppercase;
+        color: var(--color-black);
+        text-align: left;
+      }
+
+      .label-num {
+        flex-shrink: 0;
+        color: var(--color-red);
+        font-variant-numeric: tabular-nums;
+      }
+
+      .label-dash {
+        flex-shrink: 0;
+        display: inline-block;
+        width: 24px;
+        height: 2px;
+        background: var(--color-black);
+      }
+
+      .label-text {
+        min-width: 0;
+        overflow-wrap: anywhere;
+        word-break: break-word;
+      }
+
+      .section-title {
+        margin: 12px 0 0;
+        font-size: clamp(28px, 2.8vw, 40px);
+        font-weight: 700;
+        line-height: 1.05;
+        letter-spacing: -0.02em;
+        color: var(--color-black);
+        text-align: left;
+        overflow-wrap: anywhere;
+      }
+
+      .section-note {
+        margin: 12px 0 0;
+        max-width: 58ch;
+        font-size: 15px;
+        font-weight: 400;
+        line-height: 1.5;
+        color: var(--color-black);
+        text-align: left;
+        overflow-wrap: anywhere;
+      }
+
+      .inline-btn {
+        display: inline-block;
+        padding: 0 0 4px;
+        background: transparent;
+        border: 0;
+        border-bottom: 2px solid var(--color-black);
+        border-radius: 0;
+        box-shadow: none;
+        color: var(--color-black);
+        font-family: var(--font-sans);
+        font-size: 13px;
+        font-weight: 700;
+        line-height: 1.3;
+        letter-spacing: 0.08em;
+        text-transform: uppercase;
+        text-decoration: none;
+        text-align: left;
+        white-space: nowrap;
+        transition: border-color 200ms ease;
+      }
+
+      .inline-btn:hover {
+        border-bottom-color: var(--color-red);
+      }
+
+      .inline-btn:active {
+        border-bottom-width: 3px;
+        padding-bottom: 3px;
+      }
+
+      .solid-btn {
+        display: inline-block;
+        padding: 14px 28px;
+        border: 0;
+        border-bottom: 3px solid var(--color-black);
+        border-radius: 0;
+        box-shadow: none;
+        background: var(--color-black);
+        color: var(--color-white);
+        font-family: var(--font-sans);
+        font-size: 13px;
+        font-weight: 700;
+        line-height: 1.3;
+        letter-spacing: 0.08em;
+        text-transform: uppercase;
+        text-decoration: none;
+        text-align: left;
+        cursor: pointer;
+        white-space: nowrap;
+        transition: border-color 200ms ease, background-color 200ms ease;
+      }
+
+      .solid-btn:hover {
+        border-bottom-color: var(--color-red);
+      }
+
+      .solid-btn:active {
+        background: var(--color-red);
+        border-bottom-color: var(--color-black);
+      }
+
+      .solid-btn-sm {
+        padding: 8px 16px;
+        font-size: 11px;
+        border-bottom-width: 2px;
+      }
+
+      a:focus-visible,
+      button:focus-visible,
+      input:focus-visible {
+        outline: 2px solid var(--color-black);
+        outline-offset: 2px;
+      }
+
+      /* 00 — Header */
+      .header-inner {
+        display: flex;
+        flex-wrap: wrap;
+        justify-content: space-between;
+        align-items: center;
+        gap: 16px 32px;
+        padding-block: 16px;
+      }
+
+      .brand {
+        display: inline-flex;
+        align-items: center;
+        gap: 12px;
+        min-width: 0;
+        max-width: 100%;
+        text-decoration: none;
+        color: var(--color-black);
+        text-align: left;
+      }
+
+      .brand-mark {
+        flex-shrink: 0;
+        display: block;
+        width: 28px;
+        height: 28px;
+      }
+
+      .brand-name {
+        min-width: 0;
+        font-size: 15px;
+        font-weight: 700;
+        line-height: 1.2;
+        letter-spacing: -0.01em;
+        overflow-wrap: anywhere;
+        word-break: break-word;
+      }
+
+      .top-nav {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 12px 24px;
+        min-width: 0;
+      }
+
+      .nav-link {
+        display: inline-block;
+        padding: 4px 0;
+        border-bottom: 2px solid transparent;
+        font-size: 13px;
+        font-weight: 700;
+        line-height: 1.3;
+        letter-spacing: 0.06em;
+        text-decoration: none;
+        color: var(--color-black);
+        text-align: left;
+        white-space: nowrap;
+        transition: border-color 200ms ease;
+      }
+
+      .nav-link:hover {
+        border-bottom-color: var(--color-red);
+      }
+
+      /* Hero Poster — 12-column split */
+      .hero-grid {
+        display: grid;
+        grid-template-columns: repeat(12, minmax(0, 1fr));
+        gap: 0;
+      }
+
+      .poster-field {
+        grid-column: span 7;
+        min-width: 0;
+        background: var(--color-yellow);
+        color: var(--color-black);
+        padding: clamp(24px, 4vw, 56px);
+        display: flex;
+        flex-direction: column;
+        justify-content: space-between;
+        gap: clamp(24px, 3vw, 48px);
+        border-radius: 0;
+        box-shadow: none;
+        text-align: left;
+      }
+
+      .poster-meta-bar {
+        display: flex;
+        flex-wrap: wrap;
+        justify-content: space-between;
+        align-items: baseline;
+        gap: 8px 24px;
+        padding-bottom: 12px;
+        border-bottom: 2px solid var(--color-black);
+      }
+
+      .poster-kicker {
+        font-size: 11px;
+        font-weight: 700;
+        line-height: 1.3;
+        letter-spacing: 0.08em;
+        text-transform: uppercase;
+        color: var(--color-black);
+      }
+
+      .poster-version {
+        font-size: 11px;
+        font-weight: 700;
+        line-height: 1.3;
+        letter-spacing: 0.08em;
+        font-variant-numeric: tabular-nums;
+        color: var(--color-black);
+      }
+
+      .poster-art {
+        display: block;
+        width: 100%;
+        height: auto;
+        max-height: 260px;
+      }
+
+      .poster-title {
+        margin: 0;
+        font-size: clamp(56px, 6.8vw, 108px);
+        font-weight: 700;
+        line-height: 0.94;
+        letter-spacing: -0.04em;
+        color: var(--color-black);
+        overflow-wrap: anywhere;
+        word-break: break-word;
+        text-align: left;
+      }
+
+      .hero-panel {
+        grid-column: span 5;
+        min-width: 0;
+        background: var(--color-white);
+        border-left: 2px solid var(--color-black);
+        padding: clamp(24px, 4vw, 56px) 0 clamp(24px, 4vw, 56px) clamp(24px, 3.5vw, 48px);
+        display: flex;
+        flex-direction: column;
+        justify-content: space-between;
+        gap: 32px;
+        text-align: left;
+      }
+
+      .hero-top {
+        display: flex;
+        flex-direction: column;
+        gap: 20px;
+        min-width: 0;
+      }
+
+      .hero-desc {
+        margin: 0;
+        max-width: 44ch;
+        font-size: clamp(18px, 1.45vw, 22px);
+        font-weight: 400;
+        line-height: 1.45;
+        color: var(--color-black);
+        overflow-wrap: anywhere;
+        word-break: break-word;
+        text-align: left;
+      }
+
+      .tag-grid {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 8px;
+        margin: 0;
+        padding: 0;
+        list-style: none;
+      }
+
+      .spec-tag {
+        display: inline-block;
+        padding: 6px 10px;
+        border: 1px solid var(--color-black);
+        border-radius: 0;
+        background: var(--color-white);
+        font-size: 11px;
+        font-weight: 700;
+        line-height: 1.2;
+        letter-spacing: 0.08em;
+        text-transform: uppercase;
+        color: var(--color-black);
+      }
+
+      .status-dl {
+        display: grid;
+        grid-template-columns: repeat(3, minmax(0, 1fr));
+        gap: 16px;
+        margin: 0;
+        padding: 16px 0;
+        border-top: 1px solid var(--color-black);
+        border-bottom: 1px solid var(--color-rule);
+      }
+
+      .status-cell {
+        min-width: 0;
+        text-align: left;
+      }
+
+      .status-cell dt {
+        margin: 0 0 6px;
+        font-size: 11px;
+        font-weight: 700;
+        line-height: 1.3;
+        letter-spacing: 0.08em;
+        text-transform: uppercase;
+        color: var(--color-black);
+      }
+
+      .status-cell dd {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        margin: 0;
+        font-size: 13px;
+        font-weight: 700;
+        line-height: 1.3;
+        font-variant-numeric: tabular-nums;
+        color: var(--color-black);
+      }
+
+      .status-dot {
+        flex-shrink: 0;
+        display: inline-block;
+        width: 8px;
+        height: 8px;
+        background: var(--color-black);
+      }
+
+      .status-dot-red {
+        background: var(--color-red);
+      }
+
+      .hero-actions {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 16px 24px;
+      }
+
+      /* Section padding rhythm */
+      .section-inner {
+        padding-block: clamp(48px, 6vw, 88px);
+      }
+
+      .section-head-row {
+        display: flex;
+        flex-wrap: wrap;
+        justify-content: space-between;
+        align-items: flex-end;
+        gap: 16px 48px;
+        padding-bottom: 24px;
+        margin-bottom: 32px;
+        border-bottom: 1px solid var(--color-black);
+      }
+
+      .section-head-main {
+        min-width: 0;
+        text-align: left;
+      }
+
+      .section-head-aside {
+        min-width: 0;
+        max-width: 48ch;
+        font-size: 13px;
+        font-weight: 400;
+        line-height: 1.5;
+        color: var(--color-black);
+        text-align: left;
+      }
+
+      /* 01 — Quick Upload */
+      .split-12 {
+        display: grid;
+        grid-template-columns: repeat(12, minmax(0, 1fr));
+        gap: 32px 48px;
+        align-items: start;
+      }
+
+      .upload-info {
+        grid-column: span 4;
+        min-width: 0;
+      }
+
+      .upload-main {
+        grid-column: span 8;
+        min-width: 0;
+      }
+
+      .closed-info {
+        grid-column: span 5;
+        min-width: 0;
+      }
+
+      .closed-actions-col {
+        grid-column: span 7;
+        min-width: 0;
+      }
+
+      .closed-badge-wrap {
+        margin-top: 16px;
+      }
+
+      .badge-red {
+        display: inline-block;
+        padding: 3px 8px;
+        background: var(--color-red);
+        color: var(--color-white);
+        font-size: 11px;
+        font-weight: 700;
+        line-height: 1.2;
+        letter-spacing: 0.08em;
+        text-transform: uppercase;
+        border-radius: 0;
+      }
+
+      .policy-list {
+        margin: 24px 0 0;
+        padding: 0;
+        border-top: 1px solid var(--color-black);
+      }
+
+      .policy-row {
+        display: grid;
+        grid-template-columns: minmax(96px, 120px) minmax(0, 1fr);
+        gap: 8px 16px;
+        padding: 12px 0;
+        border-bottom: 1px solid var(--color-rule);
+        align-items: baseline;
+      }
+
+      .policy-row dt {
+        font-size: 11px;
+        font-weight: 700;
+        line-height: 1.3;
+        letter-spacing: 0.08em;
+        text-transform: uppercase;
+        color: var(--color-black);
+      }
+
+      .policy-row dd {
+        margin: 0;
+        font-size: 13px;
+        font-weight: 400;
+        line-height: 1.45;
+        font-variant-numeric: tabular-nums;
+        overflow-wrap: anywhere;
+        word-break: break-word;
+      }
+
+      .upload-form {
+        margin: 0;
+        padding: clamp(20px, 3vw, 36px);
+        border-top: 2px solid var(--color-black);
+        border-bottom: 1px solid var(--color-black);
+        border-left: 2px solid var(--color-rule);
+        background: var(--color-white);
+        text-align: left;
+        transition: border-left-color 200ms ease, background-color 200ms ease;
+      }
+
+      .upload-form:hover,
+      .upload-form:focus-within {
+        border-left-color: var(--color-red);
+        background: var(--color-surface);
+      }
+
+      .field-label {
+        display: block;
+        margin: 0 0 12px;
+        font-size: 11px;
+        font-weight: 700;
+        line-height: 1.3;
+        letter-spacing: 0.08em;
+        text-transform: uppercase;
+        color: var(--color-black);
+      }
+
+      .file-input {
+        display: block;
+        width: 100%;
+        max-width: 100%;
+        padding: 14px 0;
+        border: 0;
+        border-bottom: 2px solid var(--color-black);
+        border-radius: 0;
+        box-shadow: none;
+        background: transparent;
+        color: var(--color-black);
+        font-family: var(--font-sans);
+        font-size: 14px;
+        font-weight: 400;
+        line-height: 1.4;
+        text-align: left;
+      }
+
+      .file-input::file-selector-button {
+        margin-right: 16px;
+        padding: 10px 18px;
+        border: 0;
+        border-radius: 0;
+        box-shadow: none;
+        background: var(--color-black);
+        color: var(--color-white);
+        font-family: var(--font-sans);
+        font-size: 11px;
+        font-weight: 700;
+        line-height: 1.3;
+        letter-spacing: 0.08em;
+        text-transform: uppercase;
+        cursor: pointer;
+        transition: background-color 200ms ease;
+      }
+
+      .file-input::file-selector-button:hover {
+        background: var(--color-red);
+      }
+
+      .upload-foot {
+        display: flex;
+        flex-wrap: wrap;
+        justify-content: space-between;
+        align-items: center;
+        gap: 16px 24px;
+        margin-top: 24px;
+      }
+
+      .upload-hint {
+        margin: 0;
+        max-width: 48ch;
+        font-size: 13px;
+        font-weight: 400;
+        line-height: 1.5;
+        color: var(--color-black);
+      }
+
+      .closed-slab {
+        padding: clamp(24px, 3vw, 40px);
+        border-top: 2px solid var(--color-black);
+        border-left: 2px solid var(--color-red);
+        border-bottom: 1px solid var(--color-black);
+        background: var(--color-surface);
+        text-align: left;
+      }
+
+      .closed-slab-title {
+        margin: 0 0 12px;
+        font-size: 20px;
+        font-weight: 700;
+        line-height: 1.2;
+        color: var(--color-black);
+      }
+
+      .closed-slab-text {
+        margin: 0 0 24px;
+        max-width: 56ch;
+        font-size: 15px;
+        font-weight: 400;
+        line-height: 1.5;
+        color: var(--color-black);
+      }
+
+      /* 02 — Public Showcase */
+      .showcase-grid {
+        display: grid;
+        grid-template-columns: repeat(4, minmax(0, 1fr));
+        gap: 32px 24px;
+        list-style: none;
+        margin: 0;
+        padding: 0;
+      }
+
+      .showcase-card {
+        min-width: 0;
+      }
+
+      .showcase-link {
+        display: flex;
+        flex-direction: column;
+        height: 100%;
+        padding: 12px 12px 16px 14px;
+        border-top: 1px solid var(--color-black);
+        border-left: 2px solid var(--color-rule);
+        border-bottom: 1px solid var(--color-rule);
+        border-radius: 0;
+        box-shadow: none;
+        background: transparent;
+        color: var(--color-black);
+        text-decoration: none;
+        text-align: left;
+        transition: border-left-color 200ms ease, background-color 200ms ease;
+      }
+
+      .showcase-link:hover {
+        border-left-color: var(--color-red);
+        background: var(--color-surface);
+      }
+
+      .showcase-frame {
+        display: block;
+        width: 100%;
+        aspect-ratio: 4 / 3;
+        overflow: hidden;
+        background: var(--color-surface);
+        border: 1px solid var(--color-black);
+      }
+
+      .showcase-frame img {
+        display: block;
+        width: 100%;
+        height: 100%;
+        object-fit: cover;
+        border-radius: 0;
+        filter: none;
+      }
+
+      .showcase-caption {
+        display: flex;
+        flex-direction: column;
+        gap: 4px;
+        margin-top: 12px;
+        min-width: 0;
+        text-align: left;
+      }
+
+      .showcase-idx {
+        font-size: 11px;
+        font-weight: 700;
+        line-height: 1.3;
+        letter-spacing: 0.08em;
+        font-variant-numeric: tabular-nums;
+        color: var(--color-red);
+      }
+
+      .showcase-name {
+        font-size: 15px;
+        font-weight: 700;
+        line-height: 1.3;
+        color: var(--color-black);
+        overflow-wrap: anywhere;
+        word-break: break-word;
+      }
+
+      .showcase-meta {
+        font-size: 11px;
+        font-weight: 400;
+        line-height: 1.4;
+        letter-spacing: 0.04em;
+        font-variant-numeric: tabular-nums;
+        color: var(--color-black);
+        overflow-wrap: anywhere;
+      }
+
+      /* Empty state Swiss grid poster */
+      .empty-grid {
+        display: grid;
+        grid-template-columns: repeat(4, minmax(0, 1fr));
+        gap: 24px;
+      }
+
+      .empty-statement {
+        grid-column: span 2;
+        min-width: 0;
+        display: flex;
+        flex-direction: column;
+        justify-content: space-between;
+        gap: 24px;
+        padding: clamp(24px, 3vw, 40px);
+        border-top: 2px solid var(--color-black);
+        border-left: 2px solid var(--color-red);
+        border-bottom: 1px solid var(--color-black);
+        background: var(--color-white);
+        text-align: left;
+      }
+
+      .empty-kicker {
+        font-size: 11px;
+        font-weight: 700;
+        line-height: 1.3;
+        letter-spacing: 0.08em;
+        text-transform: uppercase;
+        color: var(--color-red);
+        font-variant-numeric: tabular-nums;
+      }
+
+      .empty-title {
+        margin: 12px 0 0;
+        font-size: clamp(24px, 2.2vw, 32px);
+        font-weight: 700;
+        line-height: 1.1;
+        letter-spacing: -0.02em;
+        color: var(--color-black);
+      }
+
+      .empty-copy {
+        margin: 12px 0 0;
+        max-width: 48ch;
+        font-size: 15px;
+        font-weight: 400;
+        line-height: 1.5;
+        color: var(--color-black);
+      }
+
+      .empty-slot {
+        min-width: 0;
+        display: flex;
+        flex-direction: column;
+        gap: 12px;
+        padding: 12px 12px 16px 14px;
+        border-top: 1px solid var(--color-black);
+        border-left: 2px solid var(--color-rule);
+        border-bottom: 1px solid var(--color-rule);
+      }
+
+      .empty-wireframe {
+        display: block;
+        width: 100%;
+        aspect-ratio: 4 / 3;
+        border: 1px solid var(--color-black);
+        background: var(--color-white);
+      }
+
+      .empty-slot-meta {
+        font-size: 11px;
+        font-weight: 700;
+        line-height: 1.3;
+        letter-spacing: 0.08em;
+        font-variant-numeric: tabular-nums;
+        text-transform: uppercase;
+        color: var(--color-black);
+      }
+
+      /* 03 — Ecosystem & API */
+      .code-col {
+        grid-column: span 5;
+        min-width: 0;
+      }
+
+      .eco-col {
+        grid-column: span 7;
+        min-width: 0;
+      }
+
+      .code-slab {
+        background: var(--color-black);
+        color: var(--color-white);
+        border-radius: 0;
+        box-shadow: none;
+        padding: 24px;
+        text-align: left;
+      }
+
+      .code-bar {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 10px;
+        padding-bottom: 16px;
+        border-bottom: 1px solid var(--color-rule);
+      }
+
+      .method-badge {
+        flex-shrink: 0;
+        display: inline-block;
+        padding: 3px 8px;
+        background: var(--color-red);
+        color: var(--color-white);
+        font-family: var(--font-mono);
+        font-size: 11px;
+        font-weight: 700;
+        line-height: 1.2;
+        letter-spacing: 0.08em;
+      }
+
+      .code-endpoint {
+        min-width: 0;
+        font-family: var(--font-mono);
+        font-size: 12px;
+        font-weight: 700;
+        line-height: 1.4;
+        color: var(--color-white);
+        overflow-wrap: anywhere;
+        word-break: break-all;
+      }
+
+      .code-pre {
+        margin: 16px 0 0;
+        padding: 0 0 16px;
+        max-width: 100%;
+        overflow-x: auto;
+        font-family: var(--font-mono);
+        font-size: 12px;
+        font-weight: 400;
+        line-height: 1.65;
+        color: var(--color-white);
+        white-space: pre;
+        text-align: left;
+      }
+
+      .code-fields {
+        margin: 0;
+        padding: 16px 0 0;
+        border-top: 1px solid var(--color-rule);
+        display: grid;
+        grid-template-columns: 1fr;
+        gap: 10px;
+      }
+
+      .code-field-row {
+        display: grid;
+        grid-template-columns: minmax(120px, 152px) minmax(0, 1fr);
+        gap: 8px 12px;
+        align-items: baseline;
+      }
+
+      .code-field-row dt {
+        font-family: var(--font-mono);
+        font-size: 12px;
+        font-weight: 700;
+        line-height: 1.4;
+        color: var(--color-yellow);
+        overflow-wrap: anywhere;
+      }
+
+      .code-field-row dd {
+        margin: 0;
+        font-size: 13px;
+        font-weight: 400;
+        line-height: 1.4;
+        color: var(--color-white);
+        overflow-wrap: anywhere;
+      }
+
+      .eco-list {
+        list-style: none;
+        margin: 0;
+        padding: 0;
+        border-top: 1px solid var(--color-black);
+      }
+
+      .eco-row {
+        display: flex;
+        align-items: flex-start;
+        gap: 16px;
+        min-height: 64px;
+        padding: 20px 16px;
+        border-left: 2px solid var(--color-rule);
+        border-bottom: 1px solid var(--color-rule);
+        border-radius: 0;
+        box-shadow: none;
+        background: transparent;
+        color: var(--color-black);
+        text-decoration: none;
+        text-align: left;
+        transition: border-left-color 200ms ease, background-color 200ms ease;
+      }
+
+      .eco-row:hover {
+        border-left-color: var(--color-red);
+        background: var(--color-surface);
+      }
+
+      .row-num {
+        flex-shrink: 0;
+        padding-top: 4px;
+        font-size: 11px;
+        font-weight: 700;
+        line-height: 1.3;
+        letter-spacing: 0.08em;
+        color: var(--color-red);
+        font-variant-numeric: tabular-nums;
+      }
+
+      .eco-copy {
+        display: flex;
+        flex-direction: column;
+        gap: 6px;
+        min-width: 0;
+        text-align: left;
+      }
+
+      .eco-title {
+        font-size: 20px;
+        font-weight: 700;
+        line-height: 1.2;
+        color: var(--color-black);
+        overflow-wrap: anywhere;
+      }
+
+      .eco-desc {
+        font-size: 14px;
+        font-weight: 400;
+        line-height: 1.5;
+        color: var(--color-black);
+        overflow-wrap: anywhere;
+      }
+
+      .eco-path {
+        font-family: var(--font-mono);
+        font-size: 12px;
+        font-weight: 400;
+        line-height: 1.4;
+        color: var(--color-black);
+        overflow-wrap: anywhere;
+      }
+
+      /* 04 — Architecture & Security matrix */
+      .specs-grid {
+        display: grid;
+        grid-template-columns: repeat(4, minmax(0, 1fr));
+        gap: 0;
+        border-top: 2px solid var(--color-black);
+        border-bottom: 1px solid var(--color-black);
+      }
+
+      .spec-col {
+        min-width: 0;
+        padding: 24px 24px 28px;
+        border-left: 1px solid var(--color-rule);
+        text-align: left;
+      }
+
+      .spec-col:first-child {
+        padding-left: 0;
+        border-left: 0;
+      }
+
+      .spec-kicker {
+        font-size: 11px;
+        font-weight: 700;
+        line-height: 1.3;
+        letter-spacing: 0.08em;
+        text-transform: uppercase;
+        color: var(--color-red);
+        font-variant-numeric: tabular-nums;
+      }
+
+      .spec-heading {
+        margin: 8px 0 12px;
+        font-size: 20px;
+        font-weight: 700;
+        line-height: 1.2;
+        color: var(--color-black);
+      }
+
+      .spec-value {
+        margin: 0 0 12px;
+        font-size: 15px;
+        font-weight: 700;
+        line-height: 1.45;
+        color: var(--color-black);
+        overflow-wrap: anywhere;
+      }
+
+      .spec-detail {
+        margin: 0;
+        font-size: 13px;
+        font-weight: 400;
+        line-height: 1.55;
+        color: var(--color-black);
+        overflow-wrap: anywhere;
+      }
+
+      /* 05 — Directory & Footer */
+      .dir-grid {
+        display: grid;
+        grid-template-columns: repeat(3, minmax(0, 1fr));
+        gap: 32px 48px;
+      }
+
+      .dir-col {
+        min-width: 0;
+      }
+
+      .dir-col-head {
+        margin: 0 0 12px;
+        padding-bottom: 8px;
+        border-bottom: 2px solid var(--color-black);
+        display: flex;
+        align-items: baseline;
+        justify-content: space-between;
+        gap: 12px;
+      }
+
+      .dir-col-title {
+        font-size: 15px;
+        font-weight: 700;
+        line-height: 1.3;
+        color: var(--color-black);
+      }
+
+      .dir-col-tag {
+        font-size: 11px;
+        font-weight: 700;
+        line-height: 1.3;
+        letter-spacing: 0.08em;
+        text-transform: uppercase;
+        color: var(--color-black);
+      }
+
+      .dir-list {
+        list-style: none;
+        margin: 0;
+        padding: 0;
+      }
+
+      .dir-row {
+        display: flex;
+        align-items: baseline;
+        gap: 12px;
+        min-height: 52px;
+        padding: 12px 12px 12px 14px;
+        border-left: 2px solid var(--color-rule);
+        border-bottom: 1px solid var(--color-rule);
+        border-radius: 0;
+        box-shadow: none;
+        background: transparent;
+        color: var(--color-black);
+        text-decoration: none;
+        text-align: left;
+        transition: border-left-color 200ms ease, background-color 200ms ease;
+      }
+
+      .dir-row:hover {
+        border-left-color: var(--color-red);
+        background: var(--color-surface);
+      }
+
+      .dir-copy {
+        display: flex;
+        flex-direction: column;
+        gap: 2px;
+        min-width: 0;
+        text-align: left;
+      }
+
+      .dir-title {
+        font-size: 15px;
+        font-weight: 700;
+        line-height: 1.3;
+        color: var(--color-black);
+        overflow-wrap: anywhere;
+      }
+
+      .dir-path {
+        font-family: var(--font-mono);
+        font-size: 12px;
+        font-weight: 400;
+        line-height: 1.4;
+        color: var(--color-black);
+        overflow-wrap: anywhere;
+      }
+
+      .footer-colophon {
+        margin-top: 48px;
+        padding-top: 20px;
+        border-top: 1px solid var(--color-black);
+        display: flex;
+        flex-wrap: wrap;
+        justify-content: space-between;
+        align-items: baseline;
+        gap: 12px 32px;
+      }
+
+      .foot-meta {
+        font-size: 11px;
+        font-weight: 700;
+        line-height: 1.3;
+        letter-spacing: 0.08em;
+        font-variant-numeric: tabular-nums;
+        text-transform: uppercase;
+        color: var(--color-black);
+      }
+
+      /* Responsive breakpoints */
+      @media (max-width: 1024px) {
+        .poster-field {
+          grid-column: span 12;
+        }
+
+        .hero-panel {
+          grid-column: span 12;
+          border-left: 0;
+          border-top: 2px solid var(--color-black);
+          padding: 32px 0;
+        }
+
+        .upload-info,
+        .upload-main,
+        .closed-info,
+        .closed-actions-col,
+        .code-col,
+        .eco-col {
+          grid-column: span 12;
+        }
+
+        .showcase-grid,
+        .empty-grid {
+          grid-template-columns: repeat(2, minmax(0, 1fr));
+        }
+
+        .specs-grid {
+          grid-template-columns: repeat(2, minmax(0, 1fr));
+        }
+
+        .spec-col:nth-child(odd) {
+          padding-left: 0;
+          border-left: 0;
+        }
+
+        .spec-col:nth-child(n + 3) {
+          border-top: 1px solid var(--color-rule);
+        }
+
+        .dir-grid {
+          grid-template-columns: repeat(2, minmax(0, 1fr));
+        }
+      }
+
+      @media (max-width: 640px) {
+        .poster-title {
+          font-size: clamp(44px, 14vw, 64px);
+        }
+
+        .status-dl {
+          grid-template-columns: repeat(2, minmax(0, 1fr));
+        }
+
+        .showcase-grid,
+        .empty-grid,
+        .specs-grid,
+        .dir-grid {
+          grid-template-columns: minmax(0, 1fr);
+        }
+
+        .empty-statement {
+          grid-column: span 1;
+        }
+
+        .spec-col,
+        .spec-col:nth-child(odd),
+        .spec-col:nth-child(n + 3) {
+          padding: 20px 0;
+          border-left: 0;
+          border-top: 1px solid var(--color-rule);
+        }
+
+        .spec-col:first-child {
+          border-top: 0;
+        }
+
+        .code-field-row,
+        .policy-row {
+          grid-template-columns: minmax(0, 1fr);
+          gap: 4px;
+        }
+      }
+
+      @media (prefers-reduced-motion: reduce) {
+        html {
+          scroll-behavior: auto;
+        }
+
+        *, *::before, *::after {
+          transition: none !important;
+          animation: none !important;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <header class="band band-rule-thick">
+      <div class="inner header-inner">
+        <a class="brand" href="/">
+          <svg class="brand-mark" viewBox="0 0 28 28" width="28" height="28" aria-hidden="true">
+            <rect x="0" y="0" width="28" height="28" fill="#000000" />
+            <line x1="7" y1="7" x2="21" y2="21" stroke="#ffffff" stroke-width="3.5" />
+            <line x1="21" y1="7" x2="7" y2="21" stroke="#ffffff" stroke-width="3.5" />
+            <rect x="21" y="21" width="4" height="4" fill="#ff0000" />
+          </svg>
+          <span class="brand-name">{{ site_name }}</span>
+        </a>
+        <nav class="top-nav" aria-label="主导航">
+          <a class="nav-link" href="#upload">上传</a>
+          <a class="nav-link" href="#showcase">图库</a>
+          <a class="nav-link" href="#ecosystem">生态接入</a>
+          <a class="nav-link" href="#specs">架构</a>
+          <a class="solid-btn solid-btn-sm" href="/admin/">控制台</a>
+        </nav>
+      </div>
+    </header>
+
+    <main>
+      <section class="band band-rule-thick" aria-label="站点海报">
+        <div class="inner hero-grid">
+          <div class="poster-field">
+            <div class="poster-meta-bar">
+              <span class="poster-kicker">PUBLIC INDEX / 公共图床索引</span>
+              <span class="poster-version">v{{ version }}</span>
+            </div>
+            <svg class="poster-art" viewBox="0 0 640 240" width="640" height="240" aria-hidden="true">
+              <rect x="1" y="1" width="638" height="238" fill="none" stroke="#000000" stroke-width="2" />
+              <line x1="160" y1="0" x2="160" y2="240" stroke="#000000" stroke-width="1" />
+              <line x1="320" y1="0" x2="320" y2="240" stroke="#000000" stroke-width="1" />
+              <line x1="480" y1="0" x2="480" y2="240" stroke="#000000" stroke-width="1" />
+              <line x1="0" y1="120" x2="640" y2="120" stroke="#000000" stroke-width="1" />
+              <path d="M 24 216 L 24 64 A 112 112 0 0 1 136 176 L 136 216 Z" fill="#000000" />
+              <rect x="24" y="24" width="32" height="32" fill="#ffffff" stroke="#000000" stroke-width="2" />
+              <circle cx="320" cy="120" r="88" fill="#ffffff" stroke="#000000" stroke-width="2" />
+              <circle cx="288" cy="120" r="56" fill="#000000" />
+              <rect x="320" y="64" width="56" height="56" fill="#ffffff" stroke="#000000" stroke-width="2" />
+              <rect x="348" y="92" width="16" height="16" fill="#ff0000" />
+              <line x1="320" y1="208" x2="320" y2="239" stroke="#ff0000" stroke-width="3" />
+              <rect x="504" y="28" width="112" height="24" fill="#000000" />
+              <rect x="504" y="68" width="80" height="24" fill="#000000" />
+              <rect x="504" y="140" width="112" height="12" fill="#000000" />
+              <rect x="504" y="164" width="64" height="48" fill="#ffffff" stroke="#000000" stroke-width="2" />
+              <rect x="580" y="164" width="36" height="48" fill="#000000" />
+              <line x1="504" y1="120" x2="616" y2="120" stroke="#ff0000" stroke-width="2" />
+            </svg>
+            <h1 class="poster-title">{{ site_name }}</h1>
+          </div>
+          <div class="hero-panel">
+            <div class="hero-top">
+              <div class="section-label">
+                <span class="label-num">00</span>
+                <span class="label-dash" aria-hidden="true"></span>
+                <span class="label-text">OVERVIEW / 系统概览</span>
+              </div>
+              <p class="hero-desc">{{ site_description }}</p>
+              <ul class="tag-grid" aria-label="核心特性">
+                <li class="spec-tag">SINGLE BINARY</li>
+                <li class="spec-tag">ZERO-JS SSR</li>
+                <li class="spec-tag">OPENDAL STORAGE</li>
+                <li class="spec-tag">BLAKE3 DEDUP</li>
+              </ul>
+            </div>
+            <div>
+              <dl class="status-dl">
+                <div class="status-cell">
+                  <dt>游客上传</dt>
+                  <dd>
+                    {% if guest_upload_enabled %}
+                    <span class="status-dot" aria-hidden="true"></span><span>已开启</span>
+                    {% else %}
+                    <span class="status-dot status-dot-red" aria-hidden="true"></span><span>已关闭</span>
+                    {% endif %}
+                  </dd>
+                </div>
+                <div class="status-cell">
+                  <dt>OpenAPI</dt>
+                  <dd>
+                    {% if openapi_enabled %}
+                    <span class="status-dot" aria-hidden="true"></span><span>已开启</span>
+                    {% else %}
+                    <span class="status-dot status-dot-red" aria-hidden="true"></span><span>已关闭</span>
+                    {% endif %}
+                  </dd>
+                </div>
+                <div class="status-cell">
+                  <dt>版本</dt>
+                  <dd>v{{ version }}</dd>
+                </div>
+              </dl>
+              <div class="hero-actions">
+                <a class="solid-btn" href="/admin/">进入控制台</a>
+                <a class="inline-btn" href="/admin/upload">浏览器上传</a>
+                {% if openapi_enabled %}
+                <a class="inline-btn" href="/api/v1/openapi.json">API 规范</a>
+                {% endif %}
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section id="upload" class="band band-rule-thick" aria-labelledby="upload-heading">
+        <div class="inner section-inner">
+          {% if guest_upload_enabled %}
+          <div class="split-12">
+            <div class="upload-info">
+              <div id="upload-heading" class="section-label">
+                <span class="label-num">01</span>
+                <span class="label-dash" aria-hidden="true"></span>
+                <span class="label-text">QUICK UPLOAD</span>
+              </div>
+              <h2 class="section-title">快速上传</h2>
+              <p class="section-note">无需 JavaScript 或登录，提交原生表单即可完成校验与入库，并自动跳转至查看页 /i/:id。</p>
+              <dl class="policy-list">
+                <div class="policy-row">
+                  <dt>单文件上限</dt>
+                  <dd>{{ max_file_size_label }}</dd>
+                </div>
+                <div class="policy-row">
+                  <dt>允许格式</dt>
+                  <dd>{{ allowed_mimes_label }}</dd>
+                </div>
+                <div class="policy-row">
+                  <dt>可见性策略</dt>
+                  <dd>public（公开展示）</dd>
+                </div>
+                <div class="policy-row">
+                  <dt>提交接口</dt>
+                  <dd>POST /upload</dd>
+                </div>
+              </dl>
+            </div>
+            <div class="upload-main">
+              <form class="upload-form" method="post" action="/upload" enctype="multipart/form-data">
+                <label class="field-label" for="guest-file">选择图片文件 / SELECT IMAGE FILE</label>
+                <input id="guest-file" class="file-input" type="file" name="file" required{% if !guest_accept.is_empty() %} accept="{{ guest_accept }}"{% endif %} />
+                <div class="upload-foot">
+                  <p class="upload-hint">服务端将执行文件魔数校验与角色组（id=0）限流；游客上传不参与跨租户去重。</p>
+                  <button class="solid-btn" type="submit">上传并获取链接</button>
+                </div>
+              </form>
+            </div>
+          </div>
+          {% else %}
+          <div class="split-12">
+            <div class="closed-info">
+              <div id="upload-heading" class="section-label">
+                <span class="label-num">01</span>
+                <span class="label-dash" aria-hidden="true"></span>
+                <span class="label-text">QUICK UPLOAD</span>
+              </div>
+              <div class="closed-badge-wrap">
+                <span class="badge-red">CLOSED</span>
+              </div>
+              <h2 class="section-title">默认关闭游客上传</h2>
+              <p class="section-note">实例默认拒绝匿名上传以防止滥用与存储膨胀。管理员可在后台角色组（id=0）中按需开启，并独立配置允许的 MIME 类型、大小上限与速率限制。</p>
+            </div>
+            <div class="closed-actions-col">
+              <div class="closed-slab">
+                <h3 class="closed-slab-title">使用账户或 API Token 上传</h3>
+                <p class="closed-slab-text">登录管理控制台即可进行拖拽批量上传、设置可见性（public / private）与自动过期 TTL，或签发最小权限 Token 接入客户端。</p>
+                <div class="hero-actions">
+                  <a class="solid-btn" href="/admin/login">登录上传</a>
+                  <a class="inline-btn" href="/admin/groups">配置游客权限</a>
+                </div>
+              </div>
+            </div>
+          </div>
+          {% endif %}
+        </div>
+      </section>
+
+      <section id="showcase" class="band band-rule-thick" aria-labelledby="showcase-heading">
+        <div class="inner section-inner">
+          <div class="section-head-row">
+            <div class="section-head-main">
+              <div id="showcase-heading" class="section-label">
+                <span class="label-num">02</span>
+                <span class="label-dash" aria-hidden="true"></span>
+                <span class="label-text">PUBLIC SHOWCASE</span>
+              </div>
+              <h2 class="section-title">公共图库预览</h2>
+            </div>
+            <p class="section-head-aside">仅陈列 visibility = public 且活跃未过期的最新图片（最多 8 张）。私密、隔离与已过期资源绝不露出，用户图像保留 100% 原始色彩。</p>
+          </div>
+
+          {% if showcase_items.is_empty() %}
+          <div class="empty-grid">
+            <div class="empty-statement">
+              <div>
+                <div class="empty-kicker">EMPTY / 00</div>
+                <h3 class="empty-title">尚无公开图片</h3>
+                <p class="empty-copy">上传图片并将可见性设为 public 后将自动陈列于此。画幅采用 4:3 原色裁切，点击任意图格直达 /i/:id 查看页。</p>
+              </div>
+              <div>
+                <a class="inline-btn" href="/admin/upload">前往上传</a>
+              </div>
+            </div>
+            <div class="empty-slot" aria-hidden="true">
+              <svg class="empty-wireframe" viewBox="0 0 400 300" width="400" height="300">
+                <line x1="0" y1="0" x2="400" y2="300" stroke="#d4d4d4" stroke-width="1" />
+                <line x1="400" y1="0" x2="0" y2="300" stroke="#d4d4d4" stroke-width="1" />
+                <rect x="24" y="24" width="352" height="252" fill="none" stroke="#d4d4d4" stroke-width="1" />
+                <line x1="16" y1="16" x2="36" y2="16" stroke="#000000" stroke-width="2" />
+                <line x1="16" y1="16" x2="16" y2="36" stroke="#000000" stroke-width="2" />
+              </svg>
+              <span class="empty-slot-meta">01 · SLOT 4:3</span>
+            </div>
+            <div class="empty-slot" aria-hidden="true">
+              <svg class="empty-wireframe" viewBox="0 0 400 300" width="400" height="300">
+                <line x1="0" y1="0" x2="400" y2="300" stroke="#d4d4d4" stroke-width="1" />
+                <line x1="400" y1="0" x2="0" y2="300" stroke="#d4d4d4" stroke-width="1" />
+                <rect x="24" y="24" width="352" height="252" fill="none" stroke="#d4d4d4" stroke-width="1" />
+                <line x1="364" y1="284" x2="384" y2="284" stroke="#000000" stroke-width="2" />
+                <line x1="384" y1="264" x2="384" y2="284" stroke="#000000" stroke-width="2" />
+              </svg>
+              <span class="empty-slot-meta">02 · SLOT 4:3</span>
+            </div>
+          </div>
+          {% else %}
+          <ol class="showcase-grid">
+            {% for item in showcase_items %}
+            <li class="showcase-card">
+              <a class="showcase-link" href="{{ item.viewer_href }}">
+                <span class="showcase-frame">
+                  <img src="{{ item.thumb_src }}" alt="{{ item.filename }}" loading="lazy" decoding="async" />
+                </span>
+                <span class="showcase-caption">
+                  <span class="showcase-idx">{{ item.num }} · {{ item.short_id }}</span>
+                  <span class="showcase-name">{{ item.filename }}</span>
+                  <span class="showcase-meta">{% if item.has_dimensions %}{{ item.dimensions }} · {% endif %}{{ item.mime }} · {{ item.size_label }}</span>
+                </span>
+              </a>
+            </li>
+            {% endfor %}
+          </ol>
+          {% endif %}
+        </div>
+      </section>
+
+      <section id="ecosystem" class="band band-rule-thick" aria-labelledby="eco-heading">
+        <div class="inner section-inner">
+          <div class="section-head-row">
+            <div class="section-head-main">
+              <div id="eco-heading" class="section-label">
+                <span class="label-num">03</span>
+                <span class="label-dash" aria-hidden="true"></span>
+                <span class="label-text">API &amp; CLI ECOSYSTEM</span>
+              </div>
+              <h2 class="section-title">零插件客户端生态</h2>
+            </div>
+            <p class="section-head-aside">标准 multipart REST 接口与内建导出端点，无需安装额外插件即可对接桌面截图工具与命令行工作流。</p>
+          </div>
+
+          <div class="split-12">
+            <div class="code-col">
+              <div class="code-slab">
+                <div class="code-bar">
+                  <span class="method-badge">POST</span>
+                  <span class="code-endpoint">{{ public_base_url }}/api/v1/upload</span>
+                </div>
+                <pre class="code-pre"><code>curl -X POST "{{ public_base_url }}/api/v1/upload" \
+  -H "Authorization: Bearer $XLMAGE_TOKEN" \
+  -F "file=@./photo.png" \
+  -F "visibility=public"</code></pre>
+                <dl class="code-fields">
+                  <div class="code-field-row">
+                    <dt>data.url</dt>
+                    <dd>原图访问地址（或策略绑定的 CDN 直链）</dd>
+                  </div>
+                  <div class="code-field-row">
+                    <dt>data.thumbnail_url</dt>
+                    <dd>缩略图网关 /r/:id/thumb（未就绪时自动回退原图）</dd>
+                  </div>
+                  <div class="code-field-row">
+                    <dt>data.deletion_url</dt>
+                    <dd>一次性删除确认链接（GET 仅展示确认页）</dd>
+                  </div>
+                  <div class="code-field-row">
+                    <dt>RFC 9457</dt>
+                    <dd>统一 application/problem+json 错误响应结构</dd>
+                  </div>
+                </dl>
+              </div>
+            </div>
+
+            <div class="eco-col">
+              <ol class="eco-list">
+                <li>
+                  <a class="eco-row" href="/admin/tokens">
+                    <span class="row-num">01</span>
+                    <span class="eco-copy">
+                      <span class="eco-title">ShareX (.sxcu)</span>
+                      <span class="eco-desc">一键导出 xlmage.sxcu 自定义上传器，签发仅含 upload / read / delete 的最小权限 Token。</span>
+                      <span class="eco-path">/api/v1/exports/sharex → /admin/tokens</span>
+                    </span>
+                  </a>
+                </li>
+                <li>
+                  <a class="eco-row" href="/admin/tokens">
+                    <span class="row-num">02</span>
+                    <span class="eco-copy">
+                      <span class="eco-title">PicGo / PicList</span>
+                      <span class="eco-desc">导出 xlmage-picgo.json，通过 jsonPath data.url 解析直链并携带 Bearer Token 与可选策略 ID。</span>
+                      <span class="eco-path">/api/v1/exports/picgo → /admin/tokens</span>
+                    </span>
+                  </a>
+                </li>
+                <li>
+                  <a class="eco-row" href="/admin/tokens">
+                    <span class="row-num">03</span>
+                    <span class="eco-copy">
+                      <span class="eco-title">uPic</span>
+                      <span class="eco-desc">导出 xlmage-upic.json，适配 macOS 菜单栏拖拽与剪贴板即时上传，自动提取 resultPath data.url。</span>
+                      <span class="eco-path">/api/v1/exports/upic → /admin/tokens</span>
+                    </span>
+                  </a>
+                </li>
+                <li>
+                  <a class="eco-row" href="/admin/tokens">
+                    <span class="row-num">04</span>
+                    <span class="eco-copy">
+                      <span class="eco-title">Typora CLI (./xlmage upload)</span>
+                      <span class="eco-desc">单二进制自带上传子命令，标准输出仅打印 URL；推荐使用 --token-env XLMAGE_TOKEN 传入令牌。</span>
+                      <span class="eco-path">./xlmage upload --endpoint {{ public_base_url }} --token-env XLMAGE_TOKEN ./a.png</span>
+                    </span>
+                  </a>
+                </li>
+              </ol>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section id="specs" class="band band-rule-thick" aria-labelledby="specs-heading">
+        <div class="inner section-inner">
+          <div class="section-head-row">
+            <div class="section-head-main">
+              <div id="specs-heading" class="section-label">
+                <span class="label-num">04</span>
+                <span class="label-dash" aria-hidden="true"></span>
+                <span class="label-text">ARCHITECTURE &amp; SECURITY</span>
+              </div>
+              <h2 class="section-title">架构与安全基线</h2>
+            </div>
+            <p class="section-head-aside">以下存储驱动与数据库后端直接读取当前二进制编译期 Cargo 特性，绝不包含虚构或未启用的能力。</p>
+          </div>
+
+          <div class="specs-grid">
+            <div class="spec-col">
+              <div class="spec-kicker">01 · STORAGE</div>
+              <h3 class="spec-heading">存储引擎</h3>
+              <p class="spec-value">{{ storage_drivers_label }}</p>
+              <p class="spec-detail">基于 Apache OpenDAL 统一抽象，支持多实例存储策略按角色组绑定与热重载，对象键强制包含随机 UUID。</p>
+            </div>
+            <div class="spec-col">
+              <div class="spec-kicker">02 · MEDIA</div>
+              <h3 class="spec-heading">媒体管线</h3>
+              <p class="spec-value">infer · EXIF · zenwebp</p>
+              <p class="spec-detail">前 64 KiB 魔数嗅探拒绝伪造 MIME，动图原图透传，静态图先按 EXIF 扶正再剥离元数据，后台异步生成缩略图与中图。</p>
+            </div>
+            <div class="spec-col">
+              <div class="spec-kicker">03 · DATABASE</div>
+              <h3 class="spec-heading">数据库</h3>
+              <p class="spec-value">{{ db_backends_label }}</p>
+              <p class="spec-detail">基于 sqlx 统一仓储接口与内嵌迁移脚本，严格隔离租户级 BLAKE3 去重索引与对象引用计数。</p>
+            </div>
+            <div class="spec-col">
+              <div class="spec-kicker">04 · SECURITY</div>
+              <h3 class="spec-heading">安全底线</h3>
+              <p class="spec-value">Argon2id · ChaCha20-Poly1305</p>
+              <p class="spec-detail">存储凭证以 HKDF-SHA256 派生子密钥 AEAD 加密落库；公网 SSR 强制 default-src 'none'，且全局不发送 COOP/COEP。</p>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <footer class="band">
+      <div class="inner section-inner">
+        <div class="section-head-row">
+          <div class="section-head-main">
+            <div class="section-label">
+              <span class="label-num">05</span>
+              <span class="label-dash" aria-hidden="true"></span>
+              <span class="label-text">DIRECTORY</span>
+            </div>
+            <h2 class="section-title">站点目录</h2>
+          </div>
+          <p class="section-head-aside">全部导航条目均指向当前服务真实注册的路由与健康探针。</p>
+        </div>
+
+        <div class="dir-grid">
+          {% for group in directory_groups %}
+          <div class="dir-col">
+            <div class="dir-col-head">
+              <span class="dir-col-title">{{ group.title }}</span>
+              <span class="dir-col-tag">{{ group.label }}</span>
+            </div>
+            <ol class="dir-list">
+              {% for item in group.items %}
+              <li>
+                <a class="dir-row" href="{{ item.href }}">
+                  <span class="row-num">{{ item.num }}</span>
+                  <span class="dir-copy">
+                    <span class="dir-title">{{ item.title }}</span>
+                    <span class="dir-path">{{ item.href }}</span>
+                  </span>
+                </a>
+              </li>
+              {% endfor %}
+            </ol>
+          </div>
+          {% endfor %}
+        </div>
+
+        <div class="footer-colophon">
+          <span class="foot-meta">xlmage v{{ version }} — {{ site_name }}</span>
+          <span class="foot-meta">SELF-HOSTED · ZERO-JS PUBLIC SSR · NO TRACKERS</span>
+        </div>
+      </div>
+    </footer>
+  </body>
+</html>

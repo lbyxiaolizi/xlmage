@@ -1,0 +1,24 @@
+# Trunk configuration for xlmage-web (root Leptos 0.8 CSR portal & /admin console)
+# Requires: rustup target add wasm32-unknown-unknown && cargo install trunk
+# Strictly NO COOP/COEP headers. Externalizes inline bootstrap script to comply with:
+#   script-src 'self' 'wasm-unsafe-eval'
+
+[build]
+target = "index.html"
+dist = "dist"
+public_url = "/"
+filehash = true
+locked = true
+minify = "on_release"
+
+[clean]
+# Preserve separately built single-thread BLAKE3 worker assets (crates/xlmage-hasher-wasm).
+preserve = ["hasher"]
+
+[[hooks]]
+stage = "post_build"
+command = "sh"
+command_arguments = ["externalize-boot.sh"]
+
+[watch]
+watch = ["src", "index.html", "styles.css"]

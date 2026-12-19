@@ -1,0 +1,13 @@
+/target/
+*.db
+*.db-wal
+*.db-shm
+.env
+master.key
+*.log
+.DS_Store
+
+# Built WASM frontend artifacts (keep placeholder files for rust-embed)
+crates/xlmage-web/dist/*
+!crates/xlmage-web/dist/.gitkeep
+!crates/xlmage-web/dist/index.html

@@ -1,0 +1,581 @@
+//! Shared server state (`AppState`), `moka` caches with exact invalidation, setup wizard token
+//! lifecycle, and DB-backed `StrategyConfigLoader` for `OpenDalStorageRegistry`.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use moka::future::Cache;
+use tokio::sync::{RwLock, Semaphore, watch};
+use xlmage_core::config::AppConfig;
+use xlmage_core::repo::{Database, Repositories};
+use xlmage_core::security::{KeyContext, SecretBox, TrustedProxies, constant_time_eq, generate_opaque_token, sha256_hex};
+use xlmage_core::{
+    ApiToken, CoreError, ImageWithObject, MediaLimits, MediaProcessor, RateLimiter, RoleGroup,
+    Session, StorageRegistry, TimestampMs, User, now_utc_ms,
+};
+use xlmage_db::DatabaseHandle;
+use xlmage_media::DefaultMediaProcessor;
+use xlmage_shared::{StorageDriverConfig, SystemSettings};
+use xlmage_storage::{BackendOptions, OpenDalStorageRegistry, StrategyConfigLoader, StrategyEntry};
+
+use crate::storage_http::ReqwestHttpTransport;
+
+/// Default TTL for the one-time first-run setup wizard token (20 minutes, `docs/design.md` 10.2).
+pub const SETUP_TOKEN_TTL_MS: i64 = 20 * 60 * 1_000;
+
+/// Default cap on concurrent Argon2id hash/verify operations to protect CPU/RAM under flood.
+pub const DEFAULT_ARGON2_CONCURRENCY: usize = 4;
+
+/// Default session cookie lifetime (7 days).
+pub const SESSION_TTL_MS: i64 = 7 * 24 * 3_600 * 1_000;
+
+/// Default password-unlocked share cookie lifetime (24 hours).
+pub const SHARE_COOKIE_TTL_MS: i64 = 24 * 3_600 * 1_000;
+
+/// Settings key for persisted [`SystemSettings`] JSON inside the `settings` table.
+pub const SYSTEM_SETTINGS_KEY: &str = "system";
+
+/// Lightweight cooperative shutdown token (avoids adding `tokio-util` outside workspace deps).
+#[derive(Clone, Debug)]
+pub struct CancellationToken {
+    tx: Arc<watch::Sender<bool>>,
+    rx: watch::Receiver<bool>,
+}
+
+impl Default for CancellationToken {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CancellationToken {
+    pub fn new() -> Self {
+        let (tx, rx) = watch::channel(false);
+        Self {
+            tx: Arc::new(tx),
+            rx,
+        }
+    }
+
+    pub fn cancel(&self) {
+        let _ = self.tx.send(true);
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        *self.rx.borrow()
+    }
+
+    pub async fn cancelled(&self) {
+        let mut rx = self.rx.clone();
+        if *rx.borrow() {
+            return;
+        }
+        while rx.changed().await.is_ok() {
+            if *rx.borrow() {
+                return;
+            }
+        }
+    }
+}
+
+/// Cached session entry validated against `user_epoch` for immediate revocation.
+#[derive(Clone, Debug)]
+pub struct CachedSession {
+    pub session: Session,
+    pub user: User,
+    pub group: RoleGroup,
+    pub user_epoch: u64,
+}
+
+/// Cached API token entry validated against `user_epoch` for immediate revocation.
+#[derive(Clone, Debug)]
+pub struct CachedApiToken {
+    pub token: ApiToken,
+    pub user: User,
+    pub group: RoleGroup,
+    pub user_epoch: u64,
+}
+
+/// In-memory `moka` cache bundle with exact per-user / per-key invalidation.
+pub struct CacheBundle {
+    pub sessions: Cache<String, CachedSession>,
+    pub api_tokens: Cache<String, CachedApiToken>,
+    pub settings: Cache<String, SystemSettings>,
+    pub role_groups: Cache<i64, RoleGroup>,
+    /// Only stores metadata for `active` + `public` images; never caches authorized bodies.
+    pub public_meta: Cache<String, ImageWithObject>,
+    user_epochs: Mutex<HashMap<i64, u64>>,
+    user_sessions: Mutex<HashMap<i64, HashSet<String>>>,
+    user_tokens: Mutex<HashMap<i64, HashSet<String>>>,
+}
+
+impl CacheBundle {
+    pub fn new(memory_max_bytes: u64) -> Self {
+        // Partition memory budget conservatively across entry-bounded moka caches.
+        let budget = memory_max_bytes.max(1024 * 1024);
+        let session_cap = (budget / 8 / 512).clamp(256, 20_000);
+        let token_cap = (budget / 8 / 512).clamp(256, 20_000);
+        let meta_cap = (budget / 2 / 1024).clamp(512, 50_000);
+
+        Self {
+            sessions: Cache::builder()
+                .max_capacity(session_cap)
+                .time_to_live(Duration::from_secs(300))
+                .build(),
+            api_tokens: Cache::builder()
+                .max_capacity(token_cap)
+                .time_to_live(Duration::from_secs(300))
+                .build(),
+            settings: Cache::builder()
+                .max_capacity(16)
+                .time_to_live(Duration::from_secs(300))
+                .build(),
+            role_groups: Cache::builder()
+                .max_capacity(256)
+                .time_to_live(Duration::from_secs(300))
+                .build(),
+            public_meta: Cache::builder()
+                .max_capacity(meta_cap)
+                .time_to_live(Duration::from_secs(120))
+                .build(),
+            user_epochs: Mutex::new(HashMap::new()),
+            user_sessions: Mutex::new(HashMap::new()),
+            user_tokens: Mutex::new(HashMap::new()),
+        }
+    }
+
+    pub fn current_user_epoch(&self, user_id: i64) -> u64 {
+        self.user_epochs
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&user_id)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    pub async fn insert_session(&self, token_hash: String, entry: CachedSession) {
+        let user_id = entry.user.id;
+        self.sessions.insert(token_hash.clone(), entry).await;
+        self.user_sessions
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .entry(user_id)
+            .or_default()
+            .insert(token_hash);
+    }
+
+    pub async fn invalidate_session(&self, token_hash: &str) {
+        self.sessions.invalidate(token_hash).await;
+    }
+
+    pub async fn insert_api_token(&self, token_hash: String, entry: CachedApiToken) {
+        let user_id = entry.user.id;
+        self.api_tokens.insert(token_hash.clone(), entry).await;
+        self.user_tokens
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .entry(user_id)
+            .or_default()
+            .insert(token_hash);
+    }
+
+    pub async fn invalidate_api_token(&self, token_hash: &str) {
+        self.api_tokens.invalidate(token_hash).await;
+    }
+
+    /// Immediately bumps the user's revocation epoch and evicts all cached sessions and API tokens.
+    pub async fn invalidate_user_auth(&self, user_id: i64) {
+        {
+            let mut epochs = self.user_epochs.lock().unwrap_or_else(|p| p.into_inner());
+            let next = epochs.entry(user_id).or_insert(0);
+            *next = next.wrapping_add(1);
+        }
+        let session_hashes: Vec<String> = self
+            .user_sessions
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&user_id)
+            .into_iter()
+            .flatten()
+            .collect();
+        for hash in session_hashes {
+            self.sessions.invalidate(&hash).await;
+        }
+        let token_hashes: Vec<String> = self
+            .user_tokens
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&user_id)
+            .into_iter()
+            .flatten()
+            .collect();
+        for hash in token_hashes {
+            self.api_tokens.invalidate(&hash).await;
+        }
+    }
+
+    pub async fn invalidate_settings(&self) {
+        self.settings.invalidate(SYSTEM_SETTINGS_KEY).await;
+    }
+
+    pub async fn invalidate_role_group(&self, group_id: i64) {
+        self.role_groups.invalidate(&group_id).await;
+        // Group policy changes (e.g., max_file_bytes / can_upload) must reflect in cached auth contexts.
+        self.sessions.invalidate_all();
+        self.api_tokens.invalidate_all();
+    }
+
+    pub async fn invalidate_public_meta(&self, short_id: &str) {
+        self.public_meta.invalidate(short_id).await;
+    }
+}
+
+struct SetupTokenState {
+    token_hash: String,
+    expires_at: TimestampMs,
+}
+
+/// Coordinates the one-time CSPRNG setup token (`docs/design.md` 10.2).
+pub struct SetupWizardState {
+    pub lock: tokio::sync::Mutex<()>,
+    token: RwLock<Option<SetupTokenState>>,
+}
+
+impl Default for SetupWizardState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SetupWizardState {
+    pub fn new() -> Self {
+        Self {
+            lock: tokio::sync::Mutex::new(()),
+            token: RwLock::new(None),
+        }
+    }
+
+    /// Generates and arms a one-time setup token (valid 20 minutes). Returns plaintext once for logging.
+    pub async fn arm(&self, now_ms: TimestampMs) -> Result<String, CoreError> {
+        let token = generate_opaque_token("stp_", 32)?;
+        let hash = sha256_hex(token.as_bytes());
+        let mut guard = self.token.write().await;
+        *guard = Some(SetupTokenState {
+            token_hash: hash,
+            expires_at: now_ms.saturating_add(SETUP_TOKEN_TTL_MS),
+        });
+        Ok(token)
+    }
+
+    /// Verifies `candidate` in constant time and checks expiry without clearing.
+    pub async fn verify(&self, candidate: &str, now_ms: TimestampMs) -> bool {
+        let guard = self.token.read().await;
+        let Some(state) = guard.as_ref() else {
+            return false;
+        };
+        if state.expires_at <= now_ms {
+            return false;
+        }
+        let candidate_hash = sha256_hex(candidate.trim().as_bytes());
+        constant_time_eq(candidate_hash.as_bytes(), state.token_hash.as_bytes())
+    }
+
+    /// Permanently clears the setup token after successful initialization.
+    pub async fn clear(&self) {
+        let mut guard = self.token.write().await;
+        *guard = None;
+    }
+
+    /// Installs a caller-provided setup token (used by tests or CLI bootstrap).
+    pub async fn set_explicit_token_for_bootstrap(&self, token: &str, now_ms: TimestampMs) {
+        let mut guard = self.token.write().await;
+        *guard = Some(SetupTokenState {
+            token_hash: sha256_hex(token.trim().as_bytes()),
+            expires_at: now_ms.saturating_add(SETUP_TOKEN_TTL_MS),
+        });
+    }
+}
+
+/// Loads and decrypts storage strategy configurations from DB for [`OpenDalStorageRegistry`].
+pub struct StrategyDbLoader {
+    repos: Repositories,
+    secret_box: Arc<SecretBox>,
+}
+
+impl StrategyDbLoader {
+    pub fn new(repos: Repositories, secret_box: Arc<SecretBox>) -> Self {
+        Self { repos, secret_box }
+    }
+
+    fn decrypt_entry(&self, row: xlmage_core::StorageStrategy) -> Result<StrategyEntry, CoreError> {
+        let plaintext = self
+            .secret_box
+            .decrypt(KeyContext::StorageCreds, &row.config_enc)?;
+        let config: StorageDriverConfig = serde_json::from_slice(&plaintext).map_err(|e| {
+            CoreError::Config(format!(
+                "failed to deserialize storage strategy {} config: {e}",
+                row.id
+            ))
+        })?;
+        Ok(StrategyEntry {
+            strategy_id: row.id,
+            driver: row.driver,
+            config,
+            is_enabled: row.is_enabled,
+        })
+    }
+}
+
+#[async_trait]
+impl StrategyConfigLoader for StrategyDbLoader {
+    async fn load_strategy(&self, strategy_id: i64) -> Result<Option<StrategyEntry>, CoreError> {
+        let Some(row) = self.repos.storage_strategies.find_by_id(strategy_id).await? else {
+            return Ok(None);
+        };
+        Ok(Some(self.decrypt_entry(row)?))
+    }
+
+    async fn load_all_enabled(&self) -> Result<Vec<StrategyEntry>, CoreError> {
+        let rows = self.repos.storage_strategies.list_enabled().await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            out.push(self.decrypt_entry(row)?);
+        }
+        Ok(out)
+    }
+}
+
+type GroupSemaphoreMap = HashMap<i64, (usize, Arc<Semaphore>)>;
+
+/// Shared application state cloned cheaply across Axum handlers and background workers.
+#[derive(Clone)]
+pub struct AppState {
+    pub config: Arc<AppConfig>,
+    pub db: DatabaseHandle,
+    pub repos: Repositories,
+    pub secret_box: Arc<SecretBox>,
+    pub storage: Arc<OpenDalStorageRegistry>,
+    pub media: Arc<dyn MediaProcessor>,
+    pub media_limits: MediaLimits,
+    pub rate_limiter: Arc<RateLimiter>,
+    pub caches: Arc<CacheBundle>,
+    pub trusted_proxies: Arc<TrustedProxies>,
+    pub argon2_semaphore: Arc<Semaphore>,
+    pub setup: Arc<SetupWizardState>,
+    pub shutdown: CancellationToken,
+    group_semaphores: Arc<Mutex<GroupSemaphoreMap>>,
+}
+
+impl AppState {
+    /// Initializes DB pool, runs migrations, builds `SecretBox`, loads enabled storage strategies
+    /// with the `reqwest` OpenDAL HTTP transporter, and arms a one-time setup token when no admin exists.
+    pub async fn init(config: AppConfig) -> Result<Self, CoreError> {
+        config.validate(true)?;
+        let trusted_proxies = TrustedProxies::parse(&config.server.trusted_proxies)?;
+        let master_key = config.resolve_master_key()?.ok_or_else(|| {
+            CoreError::Config("security.master_key or security.master_key_file is required".to_string())
+        })?;
+        let secret_box = Arc::new(SecretBox::new(master_key.to_vec(), 1)?);
+
+        tokio::fs::create_dir_all(&config.media.temp_dir)
+            .await
+            .map_err(|e| {
+                CoreError::Config(format!(
+                    "failed to create media.temp_dir '{}': {e}",
+                    config.media.temp_dir.display()
+                ))
+            })?;
+
+        let db = xlmage_db::connect_from_config(&config.database).await?;
+        db.migrate().await?;
+        let repos = db.repositories();
+
+        let http_transport = ReqwestHttpTransport::new()?.into_transporter();
+        let backend_options = BackendOptions {
+            http_transport: Some(http_transport),
+            ..BackendOptions::default()
+        };
+        let loader = Arc::new(StrategyDbLoader::new(repos.clone(), secret_box.clone()));
+        let storage = Arc::new(OpenDalStorageRegistry::with_loader(loader, backend_options));
+        let loaded = storage.reload_all().await?;
+        tracing::info!(loaded_strategies = loaded, "storage registry initialized");
+
+        let media_limits = MediaLimits {
+            max_pixels: config.media.max_image_pixels,
+            ..MediaLimits::default()
+        };
+        let media: Arc<dyn MediaProcessor> = Arc::new(DefaultMediaProcessor::with_limits(
+            config.media.decode_concurrency,
+            media_limits,
+        ));
+
+        let setup = Arc::new(SetupWizardState::new());
+        if repos.users.count_admins().await? == 0 {
+            let token = setup.arm(now_utc_ms()).await?;
+            tracing::warn!(
+                setup_token = %token,
+                ttl_minutes = 20,
+                "no admin user exists; visit /admin/setup?token=<setup_token> to initialize"
+            );
+        }
+
+        let caches = Arc::new(CacheBundle::new(config.cache.memory_max_bytes));
+        let rate_limiter = Arc::new(RateLimiter::default());
+
+        Ok(Self {
+            config: Arc::new(config),
+            db,
+            repos,
+            secret_box,
+            storage,
+            media,
+            media_limits,
+            rate_limiter,
+            caches,
+            trusted_proxies: Arc::new(trusted_proxies),
+            argon2_semaphore: Arc::new(Semaphore::new(DEFAULT_ARGON2_CONCURRENCY)),
+            setup,
+            shutdown: CancellationToken::new(),
+            group_semaphores: Arc::new(Mutex::new(HashMap::new())),
+        })
+    }
+
+    /// Returns the `StorageRegistry` trait object handle.
+    pub fn storage_registry(&self) -> Arc<dyn StorageRegistry> {
+        self.storage.clone()
+    }
+
+    /// Loads effective [`SystemSettings`] from cache or DB, falling back to config defaults.
+    pub async fn system_settings(&self) -> Result<SystemSettings, CoreError> {
+        if let Some(cached) = self.caches.settings.get(SYSTEM_SETTINGS_KEY).await {
+            return Ok(cached);
+        }
+        let default = SystemSettings {
+            site_name: "xlmage".to_string(),
+            site_description: None,
+            allow_registration: self.config.security.allow_registration,
+            allow_url_fetch: self.config.security.allow_url_fetch,
+            allow_svg_upload: self.config.security.allow_svg_upload,
+            openapi_enabled: true,
+            allow_public_gallery: true,
+        };
+        let resolved = match self.repos.settings.get(SYSTEM_SETTINGS_KEY).await? {
+            Some(row) => serde_json::from_value::<SystemSettings>(row.value_json).unwrap_or(default),
+            None => default,
+        };
+        self.caches
+            .settings
+            .insert(SYSTEM_SETTINGS_KEY.to_string(), resolved.clone())
+            .await;
+        Ok(resolved)
+    }
+
+    /// Loads a [`RoleGroup`] by ID via cache or DB.
+    pub async fn role_group(&self, group_id: i64) -> Result<Option<RoleGroup>, CoreError> {
+        if let Some(cached) = self.caches.role_groups.get(&group_id).await {
+            return Ok(Some(cached));
+        }
+        let Some(group) = self.repos.role_groups.find_by_id(group_id).await? else {
+            return Ok(None);
+        };
+        self.caches.role_groups.insert(group_id, group.clone()).await;
+        Ok(Some(group))
+    }
+
+    /// Loads a strategy summary (secret-free) by decrypting `config_enc`.
+    pub fn decrypt_strategy_config(
+        &self,
+        strategy: &xlmage_core::StorageStrategy,
+    ) -> Result<StorageDriverConfig, CoreError> {
+        let pt = self
+            .secret_box
+            .decrypt(KeyContext::StorageCreds, &strategy.config_enc)?;
+        serde_json::from_slice(&pt).map_err(|e| {
+            CoreError::Config(format!(
+                "invalid decrypted config JSON for strategy {}: {e}",
+                strategy.id
+            ))
+        })
+    }
+
+    /// Encrypts a [`StorageDriverConfig`] for storage inside `storage_strategies.config_enc`.
+    pub fn encrypt_strategy_config(
+        &self,
+        cfg: &StorageDriverConfig,
+    ) -> Result<Vec<u8>, CoreError> {
+        let pt = zeroize::Zeroizing::new(
+            serde_json::to_vec(cfg)
+                .map_err(|e| CoreError::InvalidRequest(format!("invalid strategy config: {e}")))?,
+        );
+        self.secret_box.encrypt(KeyContext::StorageCreds, &pt)
+    }
+
+    /// Acquires a non-blocking per-group upload concurrency permit.
+    pub fn try_acquire_upload_permit(
+        &self,
+        group: &RoleGroup,
+    ) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        let cap = group.max_concurrency.max(1) as usize;
+        let sem = {
+            let mut map = self
+                .group_semaphores
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            match map.get(&group.id) {
+                Some((existing_cap, sem)) if *existing_cap == cap => sem.clone(),
+                _ => {
+                    let sem = Arc::new(Semaphore::new(cap));
+                    map.insert(group.id, (cap, sem.clone()));
+                    sem
+                }
+            }
+        };
+        sem.try_acquire_owned().ok()
+    }
+
+    /// Executes an Argon2id operation bounded by `argon2_semaphore` on the blocking pool.
+    pub async fn run_argon2<T, F>(&self, f: F) -> Result<T, CoreError>
+    where
+        T: Send + 'static,
+        F: FnOnce() -> Result<T, CoreError> + Send + 'static,
+    {
+        let permit = self
+            .argon2_semaphore
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| CoreError::ServiceUnavailable("argon2 semaphore closed".to_string()))?;
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            f()
+        })
+        .await
+        .map_err(|e| CoreError::Internal(format!("argon2 task failed: {e}")))?
+    }
+
+    /// Helper to record an audit log entry without failing the primary request if logging errors.
+    pub async fn record_audit(
+        &self,
+        actor_id: Option<i64>,
+        action: &str,
+        target_type: Option<&str>,
+        target_id: Option<&str>,
+        client_ip: Option<&str>,
+        details: serde_json::Value,
+    ) {
+        let entry = xlmage_core::NewAuditLog {
+            actor_id,
+            action: action.to_string(),
+            target_type: target_type.map(ToString::to_string),
+            target_id: target_id.map(ToString::to_string),
+            client_ip: client_ip.map(ToString::to_string),
+            details_json: details,
+            now_ms: now_utc_ms(),
+        };
+        if let Err(err) = self.repos.audit_logs.record(entry).await {
+            tracing::warn!(action, error = %err, "failed to record audit log");
+        }
+    }
+}

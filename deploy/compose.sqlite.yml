@@ -1,0 +1,59 @@
+# xlmage SQLite 单容器开箱即用部署模板（对应 docs/design.md 第 10.3 节）
+#
+# 首次启动准备（在 deploy/ 目录下执行，非 root 运行用户 UID/GID 65532）：
+#   cd deploy
+#   mkdir -p ./data/tmp
+#   openssl rand -base64 32 > ./data/master.key   # 或待 CLI 完成后使用 `xlmage keygen`
+#   chmod 600 ./data/master.key
+#   chown -R 65532:65532 ./data
+#   cp .env.example .env && editor .env           # 至少修改 PUBLIC_BASE_URL
+#
+# 启动命令（在 deploy/ 目录下执行，自动读取同目录 .env）：
+#   docker compose -f compose.sqlite.yml up -d
+
+services:
+  xlmage:
+    image: ghcr.io/<org>/xlmage:minimal
+    # 本地自行构建镜像时取消注释（待 M4 联合实测 Dockerfile.minimal）：
+    # build:
+    #   context: ..
+    #   dockerfile: deploy/Dockerfile.minimal
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8080:8080"
+    environment:
+      XLMAGE__SERVER__BIND: "0.0.0.0:8080"
+      XLMAGE__SERVER__PUBLIC_BASE_URL: "${PUBLIC_BASE_URL:-https://img.example.com}"
+      XLMAGE__DATABASE__URL: "sqlite:///data/xlmage.db?mode=rwc"
+      XLMAGE__SECURITY__MASTER_KEY_FILE: "/data/master.key"
+      # 安全默认值：默认关闭开放注册、URL 抓取与 SVG 上传，启用安全 Cookie
+      # （游客上传 role_groups[0].can_upload 同样由数据库种子默认关闭）
+      XLMAGE__SECURITY__ALLOW_REGISTRATION: "false"
+      XLMAGE__SECURITY__ALLOW_URL_FETCH: "false"
+      XLMAGE__SECURITY__ALLOW_SVG_UPLOAD: "false"
+      XLMAGE__SECURITY__SECURE_COOKIES: "true"
+      # temp_dir 与 Local 存储根目录同在 /data 卷内，避免跨盘移动触发 EXDEV 错误
+      XLMAGE__MEDIA__TEMP_DIR: "/data/tmp"
+      # 可选：自定义日志或反向代理白名单（也可改为挂载 xlmage.toml）
+      # XLMAGE__TELEMETRY__LOG_LEVEL: "info"
+      # XLMAGE__TELEMETRY__LOG_FORMAT: "json"
+    volumes:
+      # 宿主机 ./data 须对非 root UID/GID 65532:65532 可读写
+      - ./data:/data
+      # 可选：挂载完整配置文件（环境变量优先级高于文件）
+      # - ./xlmage.toml:/etc/xlmage/xlmage.toml:ro
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    # scratch 镜像不含 shell / curl / wget；待 M3/M4 提供 `xlmage healthcheck` 子命令后取消注释
+    # （或改用 alpine 基础镜像探测 http://127.0.0.1:8080/healthz 与 /readyz）：
+    # healthcheck:
+    #   test: ["CMD", "/usr/local/bin/xlmage", "healthcheck"]
+    #   interval: 30s
+    #   timeout: 3s
+    #   start_period: 10s
+    #   retries: 3

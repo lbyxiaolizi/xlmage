@@ -1,0 +1,16 @@
+[package]
+name = "xlmage-web"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+xlmage-shared.workspace = true
+leptos.workspace = true
+leptos_meta.workspace = true
+leptos_router.workspace = true
+leptos_i18n.workspace = true
+thaw.workspace = true
+serde.workspace = true
+serde_json.workspace = true

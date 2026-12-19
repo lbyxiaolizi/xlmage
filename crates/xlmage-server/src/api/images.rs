@@ -1,0 +1,634 @@
+//! Image management endpoints and token-based deletion (`POST .../confirm` and `DELETE`).
+
+use axum::extract::{Path, Query, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::{Form, Json};
+use serde::Deserialize;
+use xlmage_core::security::{constant_time_eq, sha256_hex};
+use xlmage_core::{
+    CoreError, DeleteImageOutcome, ImageFilter, Pagination, UpdateImageRecord, now_utc_ms,
+};
+use xlmage_shared::{
+    ApiResponse, ImageState, ImageVisibility, PageQuery, PageResponse, Permission, ShortId,
+    UpdateImageRequest, sanitize_display_filename,
+};
+
+use crate::auth::{require_auth, require_auth_mut, verify_delete_confirm_csrf};
+use crate::error::{AppError, html_error_response, safe_instance_path, trace_id_from_ext};
+use crate::middleware::ClientIp;
+use crate::state::AppState;
+use crate::urls::{to_image_detail_dto, to_image_summary_dto};
+
+const MAX_PAGE_SIZE: u32 = 100;
+
+const fn default_page() -> u32 {
+    1
+}
+
+const fn default_page_size() -> u32 {
+    24
+}
+
+/// Flat query parameters avoiding `#[serde(flatten)]`, which breaks typed numeric
+/// deserialization (`u32`/`i64`) under `serde_urlencoded`.
+#[derive(Debug, Deserialize)]
+pub struct ListImagesQueryParams {
+    #[serde(default = "default_page")]
+    pub page: u32,
+    #[serde(default = "default_page_size")]
+    pub page_size: u32,
+    pub visibility: Option<ImageVisibility>,
+    pub state: Option<ImageState>,
+    pub album_id: Option<ShortId>,
+    pub strategy_id: Option<i64>,
+    pub query: Option<String>,
+}
+
+impl ListImagesQueryParams {
+    fn to_page_query(&self) -> PageQuery {
+        PageQuery {
+            page: self.page,
+            page_size: self.page_size,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+pub struct DeleteConfirmForm {
+    pub csrf_token: String,
+}
+
+/// `GET /api/v1/images` — scoped to caller unless `admin`.
+pub async fn list_images(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    ext: axum::http::Extensions,
+    Query(query): Query<ListImagesQueryParams>,
+) -> Response {
+    let trace_id = trace_id_from_ext(&ext);
+    let instance = "/api/v1/images";
+
+    let auth = match require_auth(&state, &headers, instance, &trace_id).await {
+        Ok(a) => a,
+        Err(err) => return err.into_response(),
+    };
+    if let Err(err) = auth.require_permission(Permission::Read) {
+        return AppError::from_core(err, instance, trace_id).into_response();
+    }
+
+    let album_db_id = match query.album_id {
+        Some(ref sid) => {
+            let alb = match state.repos.albums.find_by_short_id(sid.as_str()).await {
+                Ok(Some(a)) => a,
+                Ok(None) => {
+                    return AppError::from_core(
+                        CoreError::NotFound("album not found".to_string()),
+                        instance,
+                        trace_id,
+                    )
+                    .into_response();
+                }
+                Err(err) => return AppError::from_core(err, instance, trace_id).into_response(),
+            };
+            if !auth.is_admin() && alb.owner_id != auth.user.id {
+                return AppError::from_core(
+                    CoreError::NotFound("album not found".to_string()),
+                    instance,
+                    trace_id,
+                )
+                .into_response();
+            }
+            Some(alb.id)
+        }
+        None => None,
+    };
+
+    let page_q = query.to_page_query();
+    let (page_num, page_size) = page_q.normalized(MAX_PAGE_SIZE);
+    let (limit, offset) = page_q.limit_offset(MAX_PAGE_SIZE);
+    let filter = ImageFilter {
+        owner_id: auth.owner_scope(),
+        visibility: query.visibility,
+        state: query.state,
+        album_id: album_db_id,
+        strategy_id: query.strategy_id,
+        filename_contains: query.query.filter(|q| !q.trim().is_empty()),
+        exclude_deleted: query.state.is_none(),
+        ..Default::default()
+    };
+
+    let page = match state
+        .repos
+        .images
+        .list(&filter, Pagination::new(limit, offset))
+        .await
+    {
+        Ok(p) => p,
+        Err(err) => return AppError::from_core(err, instance, trace_id).into_response(),
+    };
+
+    let strategies = state
+        .repos
+        .storage_strategies
+        .list_all()
+        .await
+        .unwrap_or_default();
+    let base = &state.config.server.public_base_url;
+    let mut items = Vec::with_capacity(page.items.len());
+    for item in &page.items {
+        let strat = strategies.iter().find(|s| s.id == item.object.strategy_id);
+        match to_image_summary_dto(base, strat, item) {
+            Ok(dto) => items.push(dto),
+            Err(err) => return AppError::from_core(err, instance, trace_id).into_response(),
+        }
+    }
+
+    Json(ApiResponse::ok(
+        "ok",
+        PageResponse::new(items, page.total.max(0) as u64, page_num, page_size),
+    ))
+    .into_response()
+}
+
+/// `GET /api/v1/images/{short_id}` — owner or admin only.
+pub async fn get_image(
+    State(state): State<AppState>,
+    Path(raw_short_id): Path<String>,
+    headers: HeaderMap,
+    ext: axum::http::Extensions,
+) -> Response {
+    let trace_id = trace_id_from_ext(&ext);
+    let instance = format!("/api/v1/images/{raw_short_id}");
+
+    let auth = match require_auth(&state, &headers, &instance, &trace_id).await {
+        Ok(a) => a,
+        Err(err) => return err.into_response(),
+    };
+    if let Err(err) = auth.require_permission(Permission::Read) {
+        return AppError::from_core(err, instance, trace_id).into_response();
+    }
+    let Ok(short_id) = ShortId::parse(&raw_short_id) else {
+        return AppError::from_core(
+            CoreError::NotFound("image not found".to_string()),
+            instance,
+            trace_id,
+        )
+        .into_response();
+    };
+
+    let item = match state
+        .repos
+        .images
+        .find_with_object_by_short_id(short_id.as_str())
+        .await
+    {
+        Ok(Some(it)) => it,
+        Ok(None) => {
+            return AppError::from_core(
+                CoreError::NotFound("image not found".to_string()),
+                instance,
+                trace_id,
+            )
+            .into_response();
+        }
+        Err(err) => return AppError::from_core(err, instance, trace_id).into_response(),
+    };
+
+    if !auth.is_admin() && item.image.owner_id != Some(auth.user.id) {
+        return AppError::from_core(
+            CoreError::NotFound("image not found".to_string()),
+            instance,
+            trace_id,
+        )
+        .into_response();
+    }
+
+    let variants = state
+        .repos
+        .image_variants
+        .list_by_object(item.object.id)
+        .await
+        .unwrap_or_default();
+    let album_db_ids = state
+        .repos
+        .albums
+        .list_album_ids_for_image(item.image.id)
+        .await
+        .unwrap_or_default();
+    let mut album_short_ids = Vec::with_capacity(album_db_ids.len());
+    for aid in album_db_ids {
+        if let Ok(Some(alb)) = state.repos.albums.find_by_id(aid).await {
+            album_short_ids.push(alb.short_id);
+        }
+    }
+    let strategy = state
+        .repos
+        .storage_strategies
+        .find_by_id(item.object.strategy_id)
+        .await
+        .ok()
+        .flatten();
+
+    match to_image_detail_dto(
+        &state.config.server.public_base_url,
+        strategy.as_ref(),
+        &item,
+        &variants,
+        album_short_ids,
+    ) {
+        Ok(dto) => Json(ApiResponse::ok("ok", dto)).into_response(),
+        Err(err) => AppError::from_core(err, instance, trace_id).into_response(),
+    }
+}
+
+/// `PATCH /api/v1/images/{short_id}` — owner or admin, invalidates `public_meta` immediately.
+pub async fn update_image(
+    State(state): State<AppState>,
+    Path(raw_short_id): Path<String>,
+    headers: HeaderMap,
+    ext: axum::http::Extensions,
+    Json(req): Json<UpdateImageRequest>,
+) -> Response {
+    let trace_id = trace_id_from_ext(&ext);
+    let instance = format!("/api/v1/images/{raw_short_id}");
+    let client_ip = ext
+        .get::<ClientIp>()
+        .map(|c| c.0.to_string())
+        .unwrap_or_else(|| "unknown".to_string());
+
+    let auth = match require_auth_mut(&state, &headers, Permission::Upload, &instance, &trace_id).await {
+        Ok(a) => a,
+        Err(err) => return err.into_response(),
+    };
+    let Ok(short_id) = ShortId::parse(&raw_short_id) else {
+        return AppError::from_core(
+            CoreError::NotFound("image not found".to_string()),
+            instance,
+            trace_id,
+        )
+        .into_response();
+    };
+    if let Some(vis) = req.visibility
+        && !vis.is_mvp_db_supported()
+    {
+        return AppError::from_core(
+            CoreError::InvalidRequest("visibility 'unlisted' is not supported in MVP".to_string()),
+            instance,
+            trace_id,
+        )
+        .into_response();
+    }
+
+    let existing = match state.repos.images.find_by_short_id(short_id.as_str()).await {
+        Ok(Some(it)) => it,
+        Ok(None) => {
+            return AppError::from_core(
+                CoreError::NotFound("image not found".to_string()),
+                instance,
+                trace_id,
+            )
+            .into_response();
+        }
+        Err(err) => return AppError::from_core(err, instance, trace_id).into_response(),
+    };
+    if !auth.is_admin() && existing.owner_id != Some(auth.user.id) {
+        return AppError::from_core(
+            CoreError::NotFound("image not found".to_string()),
+            instance,
+            trace_id,
+        )
+        .into_response();
+    }
+
+    let now_ms = now_utc_ms();
+    let patch = UpdateImageRecord {
+        original_filename: req
+            .original_filename
+            .map(|f| sanitize_display_filename(&f)),
+        visibility: req.visibility,
+        state: None,
+        expires_at: req
+            .expires_in_seconds
+            .map(|opt| opt.map(|s| now_ms.saturating_add((s as i64).saturating_mul(1_000)))),
+    };
+    let updated = match state
+        .repos
+        .images
+        .update(existing.id, auth.owner_scope(), patch, now_ms)
+        .await
+    {
+        Ok(Some(img)) => img,
+        Ok(None) => {
+            return AppError::from_core(
+                CoreError::NotFound("image not found".to_string()),
+                instance,
+                trace_id,
+            )
+            .into_response();
+        }
+        Err(err) => return AppError::from_core(err, instance, trace_id).into_response(),
+    };
+
+    state.caches.invalidate_public_meta(short_id.as_str()).await;
+    state
+        .record_audit(
+            Some(auth.user.id),
+            "image.update",
+            Some("image"),
+            Some(short_id.as_str()),
+            Some(&client_ip),
+            serde_json::json!({ "visibility": updated.visibility.as_str() }),
+        )
+        .await;
+
+    let item = match state
+        .repos
+        .images
+        .find_with_object_by_short_id(short_id.as_str())
+        .await
+    {
+        Ok(Some(it)) => it,
+        Ok(None) => {
+            return AppError::from_core(
+                CoreError::NotFound("image not found".to_string()),
+                instance,
+                trace_id,
+            )
+            .into_response();
+        }
+        Err(err) => return AppError::from_core(err, instance, trace_id).into_response(),
+    };
+    let strategy = state
+        .repos
+        .storage_strategies
+        .find_by_id(item.object.strategy_id)
+        .await
+        .ok()
+        .flatten();
+    let variants = state
+        .repos
+        .image_variants
+        .list_by_object(item.object.id)
+        .await
+        .unwrap_or_default();
+    match to_image_detail_dto(
+        &state.config.server.public_base_url,
+        strategy.as_ref(),
+        &item,
+        &variants,
+        Vec::new(),
+    ) {
+        Ok(dto) => Json(ApiResponse::ok("updated", dto)).into_response(),
+        Err(err) => AppError::from_core(err, instance, trace_id).into_response(),
+    }
+}
+
+/// `DELETE /api/v1/images/{short_id}` — atomic soft-delete, share revoke & ref-count release.
+pub async fn delete_image(
+    State(state): State<AppState>,
+    Path(raw_short_id): Path<String>,
+    headers: HeaderMap,
+    ext: axum::http::Extensions,
+) -> Response {
+    let trace_id = trace_id_from_ext(&ext);
+    let instance = format!("/api/v1/images/{raw_short_id}");
+    let client_ip = ext
+        .get::<ClientIp>()
+        .map(|c| c.0.to_string())
+        .unwrap_or_else(|| "unknown".to_string());
+
+    let auth = match require_auth_mut(&state, &headers, Permission::Delete, &instance, &trace_id).await {
+        Ok(a) => a,
+        Err(err) => return err.into_response(),
+    };
+    let Ok(short_id) = ShortId::parse(&raw_short_id) else {
+        return AppError::from_core(
+            CoreError::NotFound("image not found".to_string()),
+            instance,
+            trace_id,
+        )
+        .into_response();
+    };
+
+    let existing = match state.repos.images.find_by_short_id(short_id.as_str()).await {
+        Ok(Some(it)) => it,
+        Ok(None) => {
+            return AppError::from_core(
+                CoreError::NotFound("image not found".to_string()),
+                instance,
+                trace_id,
+            )
+            .into_response();
+        }
+        Err(err) => return AppError::from_core(err, instance, trace_id).into_response(),
+    };
+    if !auth.is_admin() && existing.owner_id != Some(auth.user.id) {
+        return AppError::from_core(
+            CoreError::NotFound("image not found".to_string()),
+            instance,
+            trace_id,
+        )
+        .into_response();
+    }
+
+    match state
+        .repos
+        .images
+        .soft_delete_and_release_object(existing.id, auth.owner_scope(), now_utc_ms())
+        .await
+    {
+        Ok(DeleteImageOutcome::Deleted {
+            object_marked_deleting,
+            ..
+        }) => {
+            state.caches.invalidate_public_meta(short_id.as_str()).await;
+            state
+                .record_audit(
+                    Some(auth.user.id),
+                    "image.delete",
+                    Some("image"),
+                    Some(short_id.as_str()),
+                    Some(&client_ip),
+                    serde_json::json!({ "object_marked_deleting": object_marked_deleting }),
+                )
+                .await;
+            Json(ApiResponse::ok(
+                "deleted",
+                serde_json::json!({
+                    "id": short_id.as_str(),
+                    "object_marked_deleting": object_marked_deleting
+                }),
+            ))
+            .into_response()
+        }
+        Ok(DeleteImageOutcome::NotFoundOrInvalidState) => AppError::from_core(
+            CoreError::NotFound("image not found".to_string()),
+            instance,
+            trace_id,
+        )
+        .into_response(),
+        Err(err) => AppError::from_core(err, instance, trace_id).into_response(),
+    }
+}
+
+/// `DELETE /api/v1/images/by-token/{token}` — constant-time token hash verification and deletion.
+pub async fn delete_image_by_token(
+    State(state): State<AppState>,
+    Path(raw_token): Path<String>,
+    ext: axum::http::Extensions,
+) -> Response {
+    let trace_id = trace_id_from_ext(&ext);
+    let instance = safe_instance_path(&format!("/api/v1/images/by-token/{raw_token}"));
+    let client_ip = ext
+        .get::<ClientIp>()
+        .map(|c| c.0.to_string())
+        .unwrap_or_else(|| "unknown".to_string());
+
+    match execute_delete_by_token(&state, &raw_token, &client_ip).await {
+        Ok((short_id, object_marked_deleting)) => Json(ApiResponse::ok(
+            "deleted",
+            serde_json::json!({
+                "id": short_id,
+                "object_marked_deleting": object_marked_deleting
+            }),
+        ))
+        .into_response(),
+        Err(err) => AppError::from_core(err, instance, trace_id).into_response(),
+    }
+}
+
+/// `POST /api/v1/images/by-token/{token}/confirm` — browser confirmation endpoint with CSRF check.
+pub async fn confirm_delete_image_by_token(
+    State(state): State<AppState>,
+    Path(raw_token): Path<String>,
+    headers: HeaderMap,
+    ext: axum::http::Extensions,
+    Form(form): Form<DeleteConfirmForm>,
+) -> Response {
+    let trace_id = trace_id_from_ext(&ext);
+    let client_ip = ext
+        .get::<ClientIp>()
+        .map(|c| c.0.to_string())
+        .unwrap_or_else(|| "unknown".to_string());
+
+    if raw_token.len() < 16 || raw_token.len() > 256 {
+        return html_error_response(
+            StatusCode::NOT_FOUND,
+            "Not Found",
+            "Invalid deletion token.",
+            &trace_id,
+        );
+    }
+    let digest = sha256_hex(raw_token.as_bytes());
+    let img = match state.repos.images.find_by_delete_token_hash(&digest).await {
+        Ok(Some(i)) => i,
+        Ok(None) => {
+            return html_error_response(
+                StatusCode::NOT_FOUND,
+                "Not Found",
+                "Deletion link is invalid or already used.",
+                &trace_id,
+            );
+        }
+        Err(_) => {
+            return html_error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Internal Server Error",
+                "Failed to verify deletion link.",
+                &trace_id,
+            );
+        }
+    };
+    let Some(stored_hash) = img.delete_token_hash.as_deref() else {
+        return html_error_response(StatusCode::NOT_FOUND, "Not Found", "Invalid token.", &trace_id);
+    };
+    if !constant_time_eq(digest.as_bytes(), stored_hash.to_ascii_lowercase().as_bytes()) {
+        return html_error_response(StatusCode::NOT_FOUND, "Not Found", "Invalid token.", &trace_id);
+    }
+    if !verify_delete_confirm_csrf(&state, &headers, stored_hash, &form.csrf_token) {
+        return html_error_response(
+            StatusCode::FORBIDDEN,
+            "Forbidden",
+            "Invalid CSRF confirmation token.",
+            &trace_id,
+        );
+    }
+
+    match execute_delete_by_token(&state, &raw_token, &client_ip).await {
+        Ok((short_id, _)) => html_error_response(
+            StatusCode::OK,
+            "Image Deleted",
+            &format!("Image {short_id} has been deleted."),
+            &trace_id,
+        ),
+        Err(CoreError::NotFound(_)) => html_error_response(
+            StatusCode::NOT_FOUND,
+            "Not Found",
+            "Image was already deleted or not found.",
+            &trace_id,
+        ),
+        Err(_) => html_error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Internal Server Error",
+            "Failed to delete image.",
+            &trace_id,
+        ),
+    }
+}
+
+async fn execute_delete_by_token(
+    state: &AppState,
+    raw_token: &str,
+    client_ip: &str,
+) -> Result<(String, bool), CoreError> {
+    if raw_token.len() < 16 || raw_token.len() > 256 {
+        return Err(CoreError::NotFound("invalid delete token".to_string()));
+    }
+    let digest = sha256_hex(raw_token.as_bytes());
+    let img = state
+        .repos
+        .images
+        .find_by_delete_token_hash(&digest)
+        .await?
+        .ok_or_else(|| CoreError::NotFound("invalid delete token".to_string()))?;
+
+    let stored_hash = img
+        .delete_token_hash
+        .as_deref()
+        .ok_or_else(|| CoreError::NotFound("invalid delete token".to_string()))?;
+    if !constant_time_eq(digest.as_bytes(), stored_hash.to_ascii_lowercase().as_bytes()) {
+        return Err(CoreError::NotFound("invalid delete token".to_string()));
+    }
+
+    match state
+        .repos
+        .images
+        .soft_delete_and_release_object(img.id, None, now_utc_ms())
+        .await?
+    {
+        DeleteImageOutcome::Deleted {
+            object_marked_deleting,
+            ..
+        } => {
+            state
+                .caches
+                .invalidate_public_meta(img.short_id.as_str())
+                .await;
+            state
+                .record_audit(
+                    img.owner_id,
+                    "image.delete_by_token",
+                    Some("image"),
+                    Some(img.short_id.as_str()),
+                    Some(client_ip),
+                    serde_json::json!({ "object_marked_deleting": object_marked_deleting }),
+                )
+                .await;
+            Ok((img.short_id.to_string(), object_marked_deleting))
+        }
+        DeleteImageOutcome::NotFoundOrInvalidState => {
+            Err(CoreError::NotFound("image already deleted".to_string()))
+        }
+    }
+}

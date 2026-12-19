@@ -1,0 +1,13 @@
+[package]
+name = "xlmage-shared"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+# Strict boundary (docs/design.md 3.2): MUST remain WASM-safe.
+# Forbidden dependencies: sqlx, tokio, opendal, image, axum, getrandom.
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true

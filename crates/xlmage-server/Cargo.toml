@@ -1,0 +1,51 @@
+[package]
+name = "xlmage-server"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[features]
+default = ["sqlite", "postgres", "storage-s3", "storage-r2", "storage-oss", "storage-cos"]
+sqlite = ["xlmage-db/sqlite"]
+postgres = ["xlmage-db/postgres"]
+# [V1] Reserved: mysql = ["xlmage-db/mysql"]
+storage-s3 = ["xlmage-storage/storage-s3"]
+storage-r2 = ["xlmage-storage/storage-r2"]
+storage-oss = ["xlmage-storage/storage-oss"]
+storage-cos = ["xlmage-storage/storage-cos"]
+# [V1] Reserved: compat-smms, compat-lsky, webdav-server, metrics, avif
+# [V2] Reserved: vips, ort-nsfw
+
+[dependencies]
+xlmage-core.workspace = true
+xlmage-db = { workspace = true, default-features = false }
+xlmage-storage = { workspace = true, default-features = false }
+xlmage-media.workspace = true
+xlmage-shared.workspace = true
+async-trait.workspace = true
+axum.workspace = true
+base64.workspace = true
+bytes.workspace = true
+futures-core.workspace = true
+moka.workspace = true
+opendal.workspace = true
+reqwest.workspace = true
+rust-embed.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+subtle.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tower.workspace = true
+tower-http.workspace = true
+tracing.workspace = true
+url.workspace = true
+utoipa.workspace = true
+askama.workspace = true
+zeroize.workspace = true
+blake3.workspace = true
+
+[dev-dependencies]
+image.workspace = true

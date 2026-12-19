@@ -1,0 +1,118 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/xlmage-shared",
+    "crates/xlmage-core",
+    "crates/xlmage-db",
+    "crates/xlmage-storage",
+    "crates/xlmage-media",
+    "crates/xlmage-server",
+    "crates/xlmage-web",
+    "crates/xlmage-hasher-wasm",
+    "crates/xlmage-bin",
+]
+# Exclude wasm32-only crates from default host builds so `cargo check` / `cargo test`
+# pass on hosts without the wasm32-unknown-unknown target. All members are still
+# resolved together in Cargo.lock (PoC #3).
+default-members = [
+    "crates/xlmage-shared",
+    "crates/xlmage-core",
+    "crates/xlmage-db",
+    "crates/xlmage-storage",
+    "crates/xlmage-media",
+    "crates/xlmage-server",
+    "crates/xlmage-bin",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+# opendal 0.60.0 requires rustc >= 1.95 (exceeds sqlx 0.9.1 MSRV of 1.94.0).
+rust-version = "1.95"
+# license = "TBD" # Pending maintainer decision (see docs/design.md)
+publish = false
+
+[workspace.dependencies]
+# Internal crates
+xlmage-shared = { path = "crates/xlmage-shared" }
+xlmage-core = { path = "crates/xlmage-core" }
+xlmage-db = { path = "crates/xlmage-db" }
+xlmage-storage = { path = "crates/xlmage-storage" }
+xlmage-media = { path = "crates/xlmage-media" }
+xlmage-server = { path = "crates/xlmage-server" }
+
+# Core / serialization / errors / identifiers
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+toml = "1.2.3"
+thiserror = "2.0.21"
+async-trait = "0.1.92"
+arc-swap = "1.9.5"
+bytes = "1.12.2"
+futures-core = "0.3.34"
+url = "2.5.9"
+ipnet = "2.12.3"
+base64 = "0.22.1"
+uuid = { version = "1.29.3", default-features = false, features = ["serde"] }
+ulid = "3.0.0"
+
+# Async runtime & observability
+tokio = { version = "1.54.2", features = ["rt-multi-thread", "macros", "signal", "fs", "io-util", "time", "sync"] }
+tracing = "0.1.45"
+tracing-subscriber = { version = "0.3.24", features = ["env-filter", "fmt", "json"] }
+
+# Web / HTTP / API / Templates / Static embed
+axum = { version = "0.8.9", features = ["multipart"] }
+tower = "0.5.3"
+tower-http = { version = "0.7.1", features = ["trace", "limit", "request-id", "timeout", "sensitive-headers"] }
+utoipa = { version = "6.0.0", features = ["macros", "axum_extras", "uuid"] }
+askama = "0.16.1"
+rust-embed = "8.14.0"
+moka = { version = "0.12.15", features = ["future"] }
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "json", "multipart", "stream"] }
+
+# Database (MVP: sqlite + postgres; [V1] mysql intentionally disabled)
+sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "tls-rustls-ring-webpki", "migrate", "json", "derive"] }
+
+# Storage ([MVP] services-fs always on; s3/r2/oss/cos gated by features)
+opendal = { version = "0.60.0", default-features = false, features = ["services-fs"] }
+
+# Media & hashing
+image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "gif", "webp"] }
+fast_image_resize = "6.2.0"
+zenwebp = "0.5.0"
+kamadak-exif = "0.6.2"
+infer = "0.22.0"
+blake3 = "1.8.9"
+
+# Security & crypto
+argon2 = "0.6.0"
+chacha20poly1305 = "0.11.0"
+sha2 = "0.11.3"
+hkdf = "0.13.0"
+rand = "0.10.5"
+subtle = "2.6.1"
+zeroize = "1.9.2"
+
+# CLI & allocator
+clap = { version = "4.6.10", features = ["derive", "env"] }
+mimalloc = "0.1.52"
+
+# Frontend / WASM (excluded from default-members; resolved in shared Cargo.lock)
+leptos = { version = "0.8.23", features = ["csr"] }
+leptos_meta = "0.8.7"
+leptos_router = "0.8.17"
+leptos_i18n = { version = "0.6.4", default-features = false, features = ["csr", "icu_compiled_data"] }
+thaw = { version = "=0.5.0-beta", features = ["csr"] }
+wasm-bindgen = "0.2.130"
+
+[profile.release]
+opt-level = "z"
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"
+
+# Keep throughput-sensitive image processing crate optimized for speed (docs/design.md 3.4)
+[profile.release.package.xlmage-media]
+opt-level = 3

@@ -1,0 +1,124 @@
+#![cfg(feature = "postgres")]
+
+mod common;
+
+use std::process::Command;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use xlmage_core::config::DatabaseConfig;
+use xlmage_core::repo::Database;
+use xlmage_db::{connect_from_config, connect_postgres};
+
+struct EphemeralPgContainer {
+    name: String,
+    url: String,
+}
+
+impl EphemeralPgContainer {
+    fn start() -> Self {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let name = format!("xlmage-db-pg-test-{}-{nanos}", std::process::id());
+        let password = "xlmage_test_password";
+
+        let run_out = Command::new("docker")
+            .args([
+                "run",
+                "--rm",
+                "-d",
+                "--name",
+                &name,
+                "-e",
+                &format!("POSTGRES_PASSWORD={password}"),
+                "-e",
+                "POSTGRES_DB=xlmage_test",
+                "-p",
+                "127.0.0.1::5432",
+                "postgres:17-alpine",
+            ])
+            .output()
+            .expect("spawn docker run postgres:17-alpine");
+
+        assert!(
+            run_out.status.success(),
+            "docker run failed: {}",
+            String::from_utf8_lossy(&run_out.stderr)
+        );
+
+        let port_out = Command::new("docker")
+            .args(["port", &name, "5432/tcp"])
+            .output()
+            .expect("query docker port");
+        assert!(
+            port_out.status.success(),
+            "docker port failed: {}",
+            String::from_utf8_lossy(&port_out.stderr)
+        );
+        let binding = String::from_utf8_lossy(&port_out.stdout);
+        let addr = binding
+            .lines()
+            .next()
+            .expect("docker port line")
+            .trim();
+        let url = format!("postgres://postgres:{password}@{addr}/xlmage_test");
+        Self { name, url }
+    }
+}
+
+impl Drop for EphemeralPgContainer {
+    fn drop(&mut self) {
+        let _ = Command::new("docker")
+            .args(["rm", "-f", &self.name])
+            .output();
+    }
+}
+
+#[tokio::test]
+async fn postgres_full_contract_suite() {
+    let (_guard, url) = match std::env::var("XLMAGE_TEST_PG_URL") {
+        Ok(env_url) if !env_url.trim().is_empty() => (None, env_url),
+        _ => {
+            let container = EphemeralPgContainer::start();
+            let url = container.url.clone();
+            (Some(container), url)
+        }
+    };
+
+    // Wait for Postgres to accept connections (cold start takes ~1-5s on alpine).
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        match connect_postgres(&url, 2).await {
+            Ok(db) => {
+                if db.health_check().await.is_ok() {
+                    db.close().await;
+                    break;
+                }
+                db.close().await;
+            }
+            Err(err) if Instant::now() < deadline => {
+                let _ = err;
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+            Err(err) => panic!("postgres failed to become ready within 30s: {err}"),
+        }
+    }
+
+    let cfg = DatabaseConfig {
+        url,
+        max_connections: 8,
+    };
+    let handle = connect_from_config(&cfg).await.expect("connect postgres");
+    assert_eq!(handle.backend_name(), "postgres");
+    handle.health_check().await.expect("health_check");
+
+    let db: Arc<dyn Database> = Arc::new(handle.clone());
+    common::run_full_contract_suite(db).await;
+
+    let repos = handle.repositories();
+    assert!(repos.role_groups.find_guest().await.unwrap().is_some());
+
+    handle.close().await;
+}

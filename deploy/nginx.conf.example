@@ -1,0 +1,51 @@
+# xlmage Nginx 反向代理配置示例（对应 docs/design.md 第 2.2 / 10.4 节）
+#
+# 注意事项：
+#   1. 务必将 Nginx 所在 IP / Docker 网段加入 xlmage 的 `server.trusted_proxies` CIDR 白名单。
+#   2. 严禁添加 Cross-Origin-Opener-Policy (COOP) 或 Cross-Origin-Embedder-Policy (COEP) 响应头！
+#      否则管理台预览无 CORP 头的第三方 CDN / OSS / 自定义域名外链图片会裂图。
+#   3. xlmage 已自带基础安全响应头（如防 MIME 嗅探、SVG CSP 策略等），避免在代理层覆盖冲突。
+#   4. [V1] Prometheus /metrics 默认独立监听 127.0.0.1:9090，切勿暴露至公网 server 块。
+
+# 可选：HTTP 强制跳转 HTTPS
+# server {
+#     listen 80;
+#     server_name img.example.com;
+#     return 301 https://$host$request_uri;
+# }
+
+server {
+    # Nginx >= 1.25.1 推荐写法；更早版本请改用 `listen 443 ssl http2;`
+    listen 443 ssl;
+    http2 on;
+    server_name img.example.com;
+
+    ssl_certificate     /etc/ssl/certs/img.example.com.fullchain.pem;
+    ssl_certificate_key /etc/ssl/private/img.example.com.key;
+
+    # 略大于 xlmage 的 server.global_max_body_bytes（默认 52428800 / 50 MiB），预留 multipart 边界开销
+    client_max_body_size 60m;
+    # 关闭请求缓冲，将上传流直接透传给 Axum，减少代理盘 IO 与延迟
+    proxy_request_buffering off;
+    proxy_read_timeout 120s;
+    proxy_send_timeout 120s;
+
+    location / {
+        proxy_pass http://127.0.0.1:8080;
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+
+        # 警告：不要在此处添加以下两个响应头（会破坏第三方外链图片预览）：
+        #   Cross-Origin-Opener-Policy: same-origin
+        #   Cross-Origin-Embedder-Policy: require-corp
+    }
+
+    # 纵深防御：即使未来误将 metrics 绑到主端口，也不从公网反代放行
+    location = /metrics {
+        return 404;
+    }
+}

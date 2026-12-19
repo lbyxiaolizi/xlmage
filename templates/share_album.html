@@ -1,0 +1,320 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>{{ title }} - {{ site_name }}</title>
+    <style>
+      :root {
+        color-scheme: light;
+        --color-black: #000000;
+        --color-white: #ffffff;
+        --color-red: #ff0000;
+        --color-rule: #d4d4d4;
+        --color-surface: #f0f0f0;
+        --font-sans: 'Helvetica Neue', Inter, Arial, ui-sans-serif, system-ui, sans-serif;
+      }
+
+      *, *::before, *::after {
+        box-sizing: border-box;
+      }
+
+      html, body {
+        margin: 0;
+        padding: 0;
+        background: var(--color-white);
+        color: var(--color-black);
+        font-family: var(--font-sans);
+        font-size: 15px;
+        font-weight: 400;
+        line-height: 1.5;
+        text-align: left;
+        overflow-x: clip;
+      }
+
+      .band {
+        width: 100%;
+        background: var(--color-white);
+      }
+
+      .band-rule-thick {
+        border-bottom: 2px solid var(--color-black);
+      }
+
+      .band-rule-thin {
+        border-bottom: 1px solid var(--color-black);
+      }
+
+      .inner {
+        width: 100%;
+        max-width: 1440px;
+        margin: 0 auto;
+        padding-inline: clamp(16px, 4vw, 64px);
+        text-align: left;
+      }
+
+      @media (min-width: 1920px) {
+        .inner {
+          max-width: 1600px;
+        }
+      }
+
+      .page-head-inner {
+        padding-block: 32px 24px;
+      }
+
+      .masthead {
+        display: flex;
+        flex-wrap: wrap;
+        justify-content: space-between;
+        align-items: baseline;
+        gap: 8px 24px;
+        margin-bottom: 16px;
+      }
+
+      .section-label {
+        display: inline-flex;
+        align-items: center;
+        gap: 8px;
+        font-size: 11px;
+        font-weight: 700;
+        line-height: 1.3;
+        letter-spacing: 0.08em;
+        text-transform: uppercase;
+        color: var(--color-black);
+      }
+
+      .label-num {
+        color: var(--color-red);
+        font-variant-numeric: tabular-nums;
+      }
+
+      .label-dash {
+        display: inline-block;
+        width: 24px;
+        height: 2px;
+        background: var(--color-black);
+      }
+
+      .site-tag {
+        font-size: 11px;
+        font-weight: 700;
+        line-height: 1.3;
+        letter-spacing: 0.08em;
+        text-transform: uppercase;
+        color: var(--color-black);
+      }
+
+      h1 {
+        margin: 0;
+        font-size: clamp(24px, 2.8vw, 36px);
+        font-weight: 700;
+        line-height: 1.08;
+        letter-spacing: -0.02em;
+        overflow-wrap: anywhere;
+        word-break: break-word;
+        text-align: left;
+      }
+
+      .content-inner {
+        padding-block: 32px 64px;
+      }
+
+      .grid {
+        display: grid;
+        grid-template-columns: repeat(auto-fill, minmax(min(260px, 100%), 1fr));
+        gap: 32px 24px;
+        list-style: none;
+        padding: 0;
+        margin: 0;
+        counter-reset: album-item;
+      }
+
+      .card {
+        min-width: 0;
+        counter-increment: album-item;
+        border-top: 1px solid var(--color-black);
+        border-left: 2px solid var(--color-rule);
+        border-radius: 0;
+        box-shadow: none;
+        padding: 12px 12px 16px 14px;
+        background: transparent;
+        text-align: left;
+        transition: border-left-color 200ms ease, background-color 200ms ease;
+      }
+
+      .card::before {
+        content: counter(album-item, decimal-leading-zero);
+        display: block;
+        margin-bottom: 8px;
+        font-size: 11px;
+        font-weight: 700;
+        line-height: 1.3;
+        letter-spacing: 0.08em;
+        font-variant-numeric: tabular-nums;
+        color: var(--color-red);
+      }
+
+      .card:hover,
+      .card:focus-within {
+        border-left-color: var(--color-red);
+        background: var(--color-surface);
+      }
+
+      .card a {
+        display: block;
+        color: var(--color-black);
+        text-decoration: none;
+        border-radius: 0;
+      }
+
+      .card a:focus-visible,
+      .single a:focus-visible {
+        outline: 2px solid var(--color-black);
+        outline-offset: 2px;
+      }
+
+      .card img {
+        display: block;
+        width: 100%;
+        aspect-ratio: 4 / 3;
+        height: auto;
+        object-fit: cover;
+        border: 1px solid var(--color-black);
+        border-radius: 0;
+        box-shadow: none;
+        background: var(--color-surface);
+      }
+
+      .card .cap {
+        margin-top: 12px;
+        font-size: 13px;
+        font-weight: 700;
+        line-height: 1.35;
+        overflow-wrap: anywhere;
+        word-break: break-word;
+        color: var(--color-black);
+        text-align: left;
+      }
+
+      .single {
+        margin: 0;
+        padding: 0;
+        text-align: left;
+      }
+
+      .single + .single {
+        margin-top: 48px;
+        padding-top: 24px;
+        border-top: 1px solid var(--color-black);
+      }
+
+      .single-stage {
+        display: block;
+        background: var(--color-surface);
+        border: 1px solid var(--color-black);
+        border-radius: 0;
+        box-shadow: none;
+        padding: clamp(16px, 2.5vw, 32px);
+        text-align: left;
+      }
+
+      .single a {
+        display: inline-block;
+        max-width: 100%;
+        color: var(--color-black);
+        text-decoration: none;
+        border-radius: 0;
+      }
+
+      .single img {
+        display: block;
+        max-width: 100%;
+        max-height: 78vh;
+        width: auto;
+        height: auto;
+        margin: 0;
+        border-radius: 0;
+        box-shadow: none;
+        object-fit: contain;
+      }
+
+      .single p {
+        margin: 16px 0 0;
+        padding: 12px 0;
+        border-top: 1px solid var(--color-black);
+        border-bottom: 1px solid var(--color-black);
+        font-size: 15px;
+        font-weight: 400;
+        line-height: 1.5;
+        font-variant-numeric: tabular-nums;
+        overflow-wrap: anywhere;
+        text-align: left;
+      }
+
+      @media (max-width: 640px) {
+        .page-head-inner {
+          padding-block: 24px 20px;
+        }
+
+        h1 {
+          font-size: 20px;
+          line-height: 1.2;
+        }
+
+        .content-inner {
+          padding-block: 24px 48px;
+        }
+      }
+
+      @media (prefers-reduced-motion: reduce) {
+        *, *::before, *::after {
+          transition: none !important;
+          animation: none !important;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <header class="band band-rule-thick">
+      <div class="inner page-head-inner">
+        <div class="masthead">
+          <div class="section-label">
+            <span class="label-num">01</span>
+            <span class="label-dash" aria-hidden="true"></span>
+            <span>XLMAGE SHARE</span>
+          </div>
+          <span class="site-tag">{{ site_name }}</span>
+        </div>
+        <h1>{{ title }}</h1>
+      </div>
+    </header>
+    <main class="band band-rule-thin">
+      <div class="inner content-inner">
+        {% if is_album %}
+        <ul class="grid">
+          {% for item in items %}
+          <li class="card">
+            <a href="{{ item.media_url }}">
+              <img src="{{ item.thumb_url }}" alt="{{ item.filename }}" loading="lazy" />
+              <div class="cap">{{ item.filename }}</div>
+            </a>
+          </li>
+          {% endfor %}
+        </ul>
+        {% else %}
+        {% for item in items %}
+        <div class="single">
+          <div class="single-stage">
+            <a href="{{ item.media_url }}">
+              <img src="{{ item.media_url }}" alt="{{ item.filename }}" />
+            </a>
+          </div>
+          <p>{{ item.filename }} · {{ item.mime }} · {{ item.size_label }}</p>
+        </div>
+        {% endfor %}
+        {% endif %}
+      </div>
+    </main>
+  </body>
+</html>

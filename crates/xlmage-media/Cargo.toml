@@ -1,0 +1,26 @@
+[package]
+name = "xlmage-media"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[features]
+default = []
+# [V1] avif = []       # ravif 0.13.0
+# [V2] vips = []       # libvips (glibc full image only, never musl)
+
+[dependencies]
+xlmage-core.workspace = true
+xlmage-shared.workspace = true
+async-trait.workspace = true
+bytes.workspace = true
+image.workspace = true
+fast_image_resize.workspace = true
+zenwebp.workspace = true
+kamadak-exif.workspace = true
+infer.workspace = true
+blake3.workspace = true
+sha2.workspace = true
+tokio.workspace = true
+tracing.workspace = true

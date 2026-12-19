@@ -1,0 +1,33 @@
+[package]
+name = "xlmage-storage"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[features]
+default = ["storage-s3", "storage-r2", "storage-oss", "storage-cos"]
+# Qiniu Kodo is accessed through `storage-s3` (`services-s3`) via its S3-compatible endpoint
+# (Apache OpenDAL Issue #2640 has no built-in native `services-kodo`).
+storage-s3 = ["opendal/services-s3"]
+storage-r2 = ["opendal/services-r2"]
+storage-oss = ["opendal/services-oss"]
+storage-cos = ["opendal/services-cos"]
+# [V1] Reserved:
+# storage-obs = ["opendal/services-obs"]
+# storage-uss = ["opendal/services-upyun"]
+# storage-webdav = ["opendal/services-webdav"]
+# storage-ftp = ["opendal/services-ftp"]
+# storage-sftp = ["opendal/services-sftp"]
+
+[dependencies]
+xlmage-core.workspace = true
+xlmage-shared.workspace = true
+opendal.workspace = true
+arc-swap.workspace = true
+async-trait.workspace = true
+bytes.workspace = true
+futures-core.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+url.workspace = true

@@ -1,0 +1,162 @@
+# syntax=docker/dockerfile:1.7
+# =============================================================================
+# xlmage minimal 镜像多阶段构建模板（对应 docs/design.md 第 1.3 / 3.4 / 8.2 / 10.3 节）
+#
+# ⚠️ 构建状态说明：未执行构建验证，待 M4 联合实测。
+#   原因：
+#   1. 当前仓库处于 M0 脚手架阶段，xlmage-web / xlmage-hasher-wasm / xlmage-bin
+#      尚未完成全部业务与 CLI（如 keygen / init / serve / healthcheck）实现；
+#   2. PoC #3（Cargo.lock）发现 opendal 0.60.0 要求 rustc >= 1.95（高于 sqlx 0.9.1 的 1.94），
+#      且 reqwest 0.13.5 默认 rustls 拉入 aws-lc-sys，与 sqlx 的 ring 并存——待 PoC #1 / M4
+#      验证 musl 下 C 依赖编译链接（可能需按需调整 CC_*/CFLAGS 或统一 rustls provider）及最终镜像体积
+#      （目标参考 ~15–35 MB）；
+#   3. 构建机/CI 须联网拉取 crates.io 依赖与 Trunk/wasm-bindgen 工具，或预置缓存；
+#      TRUNK_VERSION（0.22.2，2026 年 crates.io 最新版）与基础镜像标签待 M4 构建时复核/锁 digest。
+#
+# 构建命令参考（在仓库根目录执行，支持 linux/amd64 与 linux/arm64）：
+#   docker build -f deploy/Dockerfile.minimal -t xlmage:minimal .
+#   # 仅需 SQLite 进一步瘦身：
+#   docker build -f deploy/Dockerfile.minimal \
+#     --build-arg FEATURES="sqlite,storage-s3,storage-r2,storage-oss,storage-cos" \
+#     -t xlmage:minimal-sqlite .
+# =============================================================================
+
+# -----------------------------------------------------------------------------
+# Stage 1：构建 Rust/WASM 前端（/admin Leptos 0.8 CSR）与独立 blake3 Worker
+# -----------------------------------------------------------------------------
+FROM --platform=$BUILDPLATFORM rust:1.95-slim-bookworm AS wasm-builder
+
+ARG TRUNK_VERSION=0.22.2
+ARG WASM_BINDGEN_VERSION=0.2.130
+
+RUN set -eux; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends \
+        binaryen \
+        ca-certificates \
+        curl \
+        pkg-config; \
+    rm -rf /var/lib/apt/lists/*; \
+    rustup target add wasm32-unknown-unknown; \
+    # M4 联合实测时可改为校验 SHA256 后直接下载预编译 trunk / wasm-bindgen 二进制以加速 CI
+    cargo install --locked trunk --version "${TRUNK_VERSION}"; \
+    cargo install --locked wasm-bindgen-cli --version "${WASM_BINDGEN_VERSION}"
+
+WORKDIR /src
+
+# 复制完整 Workspace（Cargo.toml 引用全部 9 个成员；建议配合根 .dockerignore 排除 target/ 与 data/）
+COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
+COPY crates ./crates
+
+# 1. 构建 /admin 管理台（Leptos 0.8 CSR），输出到 crates/xlmage-web/dist/
+#    注：Trunk 构建默认清空 dist/，须先于独立的 xlmage-hasher-wasm 执行。
+WORKDIR /src/crates/xlmage-web
+RUN RUSTFLAGS="--cfg=erase_components" trunk build --release
+
+# 2. 构建独立单线程 blake3 秒传预检 Worker（xlmage-hasher-wasm）
+#    严禁误编入 /admin 主 WASM 包；M4 若改为 Trunk data-type="worker" 集成，可合并至上一步。
+WORKDIR /src
+RUN set -eux; \
+    cargo build --release --locked --target wasm32-unknown-unknown -p xlmage-hasher-wasm; \
+    mkdir -p crates/xlmage-web/dist/hasher; \
+    wasm-bindgen --target web --no-typescript \
+        --out-dir crates/xlmage-web/dist/hasher \
+        target/wasm32-unknown-unknown/release/xlmage_hasher_wasm.wasm; \
+    wasm-opt -Oz \
+        crates/xlmage-web/dist/hasher/xlmage_hasher_wasm_bg.wasm \
+        -o crates/xlmage-web/dist/hasher/xlmage_hasher_wasm_bg.wasm
+
+# -----------------------------------------------------------------------------
+# Stage 2：musl 静态编译后端单二进制（含 mimalloc 与 rust-embed 前端产物）
+# -----------------------------------------------------------------------------
+# 说明：默认按目标平台运行此阶段，规避跨架构编译 ring / aws-lc-sys / libsqlite3-sys / mimalloc
+#       所需的额外交叉 C 工具链复杂性（BuildKit 支持多节点原生 amd64/arm64 并行构建）。
+FROM rust:1.95-slim-bookworm AS rust-builder
+
+ARG FEATURES="sqlite,postgres,storage-s3,storage-r2,storage-oss,storage-cos"
+
+RUN set -eux; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends \
+        ca-certificates \
+        clang \
+        cmake \
+        make \
+        musl-tools \
+        perl \
+        pkg-config; \
+    rm -rf /var/lib/apt/lists/*; \
+    case "$(uname -m)" in \
+        x86_64)  MUSL_TARGET="x86_64-unknown-linux-musl" ;; \
+        aarch64) MUSL_TARGET="aarch64-unknown-linux-musl" ;; \
+        *) echo "Unsupported architecture: $(uname -m)" >&2; exit 1 ;; \
+    esac; \
+    rustup target add "${MUSL_TARGET}"
+
+WORKDIR /src
+
+COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
+COPY crates ./crates
+COPY migrations ./migrations
+COPY templates ./templates
+# 注入 Stage 1 编译产物，供 xlmage-server 的 rust-embed 编译期打入 .rodata
+COPY --from=wasm-builder /src/crates/xlmage-web/dist ./crates/xlmage-web/dist
+
+# Workspace release profile 已配置 opt-level="z" / lto="thin" / codegen-units=1 / strip="symbols" / panic="abort"
+# 及 xlmage-media 的 opt-level=3；musl 目标下 xlmage-bin 自动启用 mimalloc 全局分配器。
+# 待 M4 实测：确认 aws-lc-sys 与 ring 在 musl-gcc 下的编译参数（或统一 rustls provider 减小体积）。
+RUN set -eux; \
+    case "$(uname -m)" in \
+        x86_64)  MUSL_TARGET="x86_64-unknown-linux-musl" ;; \
+        aarch64) MUSL_TARGET="aarch64-unknown-linux-musl" ;; \
+    esac; \
+    export CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=musl-gcc; \
+    export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=musl-gcc; \
+    cargo build --release --locked \
+        --target "${MUSL_TARGET}" \
+        --no-default-features \
+        --features "${FEATURES}" \
+        -p xlmage-bin; \
+    mkdir -p /out /rootfs/etc /rootfs/data/tmp; \
+    cp "target/${MUSL_TARGET}/release/xlmage" /out/xlmage; \
+    # 准备极简非 root 运行用户（UID/GID 65532）及与 /data 同卷的 tmp 目录（防 EXDEV）
+    echo 'xlmage:x:65532:65532:xlmage:/data:/sbin/nologin' > /rootfs/etc/passwd; \
+    echo 'xlmage:x:65532:' > /rootfs/etc/group; \
+    chown -R 65532:65532 /rootfs/data; \
+    chmod 0750 /rootfs/data /rootfs/data/tmp
+
+# -----------------------------------------------------------------------------
+# Stage 3：极简无 Shell 运行时（scratch，非 root 65532:65532）
+# -----------------------------------------------------------------------------
+# 若运维需要容器内 shell 或 wget 探针，可改用 alpine 稳定版基础镜像（约增加 ~8 MB，仍使用 65532 非 root 用户）。
+FROM scratch AS runtime
+
+LABEL org.opencontainers.image.title="xlmage" \
+      org.opencontainers.image.description="Self-hosted image hosting server built with Rust + Leptos WASM (minimal musl build)"
+
+COPY --from=rust-builder /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
+COPY --from=rust-builder /rootfs/etc/passwd /etc/passwd
+COPY --from=rust-builder /rootfs/etc/group /etc/group
+COPY --from=rust-builder --chown=65532:65532 /rootfs/data /data
+COPY --from=rust-builder /out/xlmage /usr/local/bin/xlmage
+
+ENV SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt \
+    XLMAGE__SERVER__BIND=0.0.0.0:8080 \
+    XLMAGE__MEDIA__TEMP_DIR=/data/tmp
+
+# 注意：切勿在镜像内烘焙 master_key 或真实 public_base_url；运行时通过 env 或文件挂载注入。
+USER 65532:65532
+WORKDIR /data
+VOLUME ["/data"]
+EXPOSE 8080
+
+# 健康检查说明：
+#   scratch 镜像不含 shell / curl / wget，因此此处暂未启用 CMD-SHELL HEALTHCHECK。
+#   推荐方案（待 M3/M4 在 xlmage-bin 实现子命令后取消注释）：
+#     HEALTHCHECK --interval=30s --timeout=3s --start-period=10s --retries=3 \
+#       CMD ["/usr/local/bin/xlmage", "healthcheck"]
+#   备选方案：若改用 alpine 运行时镜像，可使用 wget -qO- http://127.0.0.1:8080/healthz 探针。
+#   服务端探针端点：GET /healthz（存活，200）与 GET /readyz（DB 连通性，SELECT 1，异常 503）。
+
+ENTRYPOINT ["/usr/local/bin/xlmage"]
+CMD ["serve"]

@@ -1,0 +1,29 @@
+# xlmage Caddy 反向代理配置示例（对应 docs/design.md 第 2.2 / 10.4 节）
+#
+# 注意事项：
+#   1. 务必将 Caddy 所在 IP / Docker 网段加入 xlmage 的 `server.trusted_proxies` CIDR 白名单。
+#   2. 严禁添加 Cross-Origin-Opener-Policy (COOP) 或 Cross-Origin-Embedder-Policy (COEP) 响应头！
+#      否则管理台预览无 CORP 头的第三方 CDN / OSS / 自定义域名外链图片会裂图。
+#   3. [V1] Prometheus /metrics 默认独立监听 127.0.0.1:9090，切勿暴露至公网域名下。
+
+img.example.com {
+    # 略大于 xlmage 的 server.global_max_body_bytes（默认 52428800 / 50 MiB），预留 multipart 边界开销
+    request_body {
+        max_size 60MB
+    }
+
+    # 纵深防御：拒绝公网访问 /metrics
+    @metrics path /metrics
+    respond @metrics 404
+
+    reverse_proxy 127.0.0.1:8080 {
+        # Caddy 默认流式透传上传请求体并自动附加 X-Forwarded-For / X-Forwarded-Proto；
+        # 按需放宽长传与大文件读超时（对齐 Nginx 示例 120s）
+        transport http {
+            read_timeout 120s
+            write_timeout 120s
+        }
+    }
+
+    # 警告：不要在此处通过 header 指令添加 COOP / COEP 头！
+}
