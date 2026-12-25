@@ -3,6 +3,7 @@ name = "xlmage-core"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license-file.workspace = true
 publish.workspace = true
 
 # Domain layer: trait abstractions only (no sqlx, opendal, image, or axum).

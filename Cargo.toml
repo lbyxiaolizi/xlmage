@@ -29,7 +29,7 @@ version = "0.1.0"
 edition = "2024"
 # opendal 0.60.0 requires rustc >= 1.95 (exceeds sqlx 0.9.1 MSRV of 1.94.0).
 rust-version = "1.95"
-# license = "TBD" # Pending maintainer decision (see docs/design.md)
+license-file = "LICENSE" # MITNC-1.1 (LicenseRef-MITNC-1.1, source-available)
 publish = false
 
 [workspace.dependencies]
