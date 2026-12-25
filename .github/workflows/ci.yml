@@ -28,9 +28,22 @@ jobs:
         with:
           toolchain: ${{ env.RUST_VERSION }}
           components: clippy, rustfmt
+          targets: wasm32-unknown-unknown
+
+      - name: Install Trunk
+        uses: taiki-e/install-action@v2
+        with:
+          tool: trunk@0.22.2
 
       - name: Cache Cargo registry and build artifacts
         uses: Swatinem/rust-cache@v2
+
+      - name: Build frontend WASM assets for rust-embed tests
+        # crates/xlmage-web/dist/* (except index.html) is gitignored, and
+        # home_page::static_assets_serve_precompressed_gzip_and_reject_direct_gz_paths
+        # verifies the precompressed /xlmage-web-*_bg.wasm asset embedded into xlmage-server.
+        working-directory: crates/xlmage-web
+        run: trunk build --release
 
       - name: Pull Postgres test image
         # postgres_e2e.rs runs `docker run --pull=never postgres:17-alpine`
