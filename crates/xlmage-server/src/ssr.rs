@@ -21,7 +21,7 @@ use crate::auth::{
     resolve_optional_auth, sign_share_cookie_value, verify_share_cookie,
 };
 use crate::error::{AppError, html_error_response, safe_instance_path, trace_id_from_ext};
-use crate::gateway::stream_object_or_variant_with_head;
+use crate::gateway::{AccessMode, DeliveryMode, MediaRequest, stream_object_or_variant_with_head};
 use crate::middleware::{ClientIp, apply_ssr_security_headers};
 use crate::state::{AppState, SHARE_COOKIE_TTL_MS};
 use crate::upload::execute_upload;
@@ -808,17 +808,17 @@ async fn serve_share_media(
     }
 
     // Always proxy share media (never presign redirect) and force private, no-store.
-    stream_object_or_variant_with_head(
+    stream_object_or_variant_with_head(MediaRequest {
         state,
-        &item,
+        item: &item,
         variant,
         headers,
-        true,
-        false,
+        access: AccessMode::Share,
+        delivery: DeliveryMode::Proxy,
         head_only,
         instance,
         trace_id,
-    )
+    })
     .await
 }
 
