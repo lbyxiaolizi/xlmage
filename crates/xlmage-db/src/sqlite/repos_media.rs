@@ -535,6 +535,50 @@ impl AlbumRepo for SqliteAlbumRepo {
     }
 }
 
+async fn lock_album_tx(
+    tx: &mut sqlx::Transaction<'_, Sqlite>,
+    album_id: i64,
+) -> Result<(), CoreError> {
+    let exists: Option<i64> = sqlx::query_scalar("SELECT id FROM albums WHERE id = ?")
+        .bind(album_id)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(map_sqlx_error)?;
+    if exists.is_none() {
+        return Err(CoreError::NotFound("album not found".to_string()));
+    }
+    Ok(())
+}
+
+async fn insert_album_image_tx(
+    tx: &mut sqlx::Transaction<'_, Sqlite>,
+    album_id: i64,
+    image_id: i64,
+    now_ms: TimestampMs,
+) -> Result<(), CoreError> {
+    let next_order: i32 = sqlx::query_scalar(
+        "SELECT COALESCE(MAX(sort_order) + 1, 0) FROM album_images WHERE album_id = ?",
+    )
+    .bind(album_id)
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(map_sqlx_error)?;
+
+    sqlx::query(
+        "INSERT INTO album_images (album_id, image_id, sort_order, added_at)
+        VALUES (?, ?, ?, ?)
+        ON CONFLICT (album_id, image_id) DO NOTHING",
+    )
+    .bind(album_id)
+    .bind(image_id)
+    .bind(next_order)
+    .bind(now_ms)
+    .execute(&mut **tx)
+    .await
+    .map_err(map_sqlx_error)?;
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // ImageRepo
 // ---------------------------------------------------------------------------
@@ -680,9 +724,14 @@ impl ImageRepo for SqliteImageRepo {
         object: NewStorageObject,
         image: NewImageRecord,
         variant_job: Option<NewJob>,
+        album_id: Option<i64>,
     ) -> Result<(StorageObject, ImageRecord, Option<Job>), CoreError> {
         validate_mvp_image_visibility(image.visibility)?;
         let mut tx = begin_immediate(&self.write_pool).await?;
+
+        if let Some(aid) = album_id {
+            lock_album_tx(&mut tx, aid).await?;
+        }
 
         let obj_row = sqlx::query(
             "INSERT INTO storage_objects (
@@ -732,6 +781,10 @@ impl ImageRepo for SqliteImageRepo {
         .map_err(map_sqlx_error)?;
         let created_image = map_image_row(&img_row)?;
 
+        if let Some(aid) = album_id {
+            insert_album_image_tx(&mut tx, aid, created_image.id, image.now_ms).await?;
+        }
+
         let created_job = match variant_job {
             Some(job) => {
                 // Patch placeholder object_id == 0 for GenerateVariants jobs created alongside a new object.
@@ -771,10 +824,15 @@ impl ImageRepo for SqliteImageRepo {
         &self,
         object_id: i64,
         image: NewImageRecord,
+        album_id: Option<i64>,
         now_ms: TimestampMs,
     ) -> Result<Option<ImageRecord>, CoreError> {
         validate_mvp_image_visibility(image.visibility)?;
         let mut tx = begin_immediate(&self.write_pool).await?;
+
+        if let Some(aid) = album_id {
+            lock_album_tx(&mut tx, aid).await?;
+        }
 
         // Must guard with state = 'active' and assert rows_affected == 1 to avoid resurrecting deleting objects.
         let bumped = sqlx::query(
@@ -814,6 +872,9 @@ impl ImageRepo for SqliteImageRepo {
         .await
         .map_err(map_sqlx_error)?;
         let created_image = map_image_row(&img_row)?;
+        if let Some(aid) = album_id {
+            insert_album_image_tx(&mut tx, aid, created_image.id, now_ms).await?;
+        }
         tx.commit().await.map_err(map_sqlx_error)?;
         Ok(Some(created_image))
     }

@@ -674,11 +674,11 @@ async fn complete_staged_upload(
                 expires_at,
                 now_ms,
             };
-            // Atomic ref_count bump guarded by state = 'active' and rows_affected == 1.
+            // Atomic ref_count bump + optional album association guarded by state = 'active'.
             if let Some(inserted) = state
                 .repos
                 .images
-                .create_deduplicated_image(existing.id, img_rec, now_ms)
+                .create_deduplicated_image(existing.id, img_rec, album_db_id, now_ms)
                 .await?
             {
                 deduplicated = true;
@@ -752,7 +752,7 @@ async fn complete_staged_upload(
         match state
             .repos
             .images
-            .create_with_new_object(new_obj, new_img, variant_job)
+            .create_with_new_object(new_obj, new_img, variant_job, album_db_id)
             .await
         {
             Ok((_obj, img, job)) => {
@@ -783,14 +783,6 @@ async fn complete_staged_upload(
 
     let image = created_image
         .ok_or_else(|| CoreError::Conflict("upload conflicted with concurrent deduplication".to_string()))?;
-
-    if let Some(album_id) = album_db_id {
-        state
-            .repos
-            .albums
-            .add_images(album_id, &[image.id], now_ms)
-            .await?;
-    }
 
     state
         .record_audit(

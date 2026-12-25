@@ -682,6 +682,7 @@ pub async fn run_full_contract_suite(db: Arc<dyn Database>) {
             .create_deduplicated_image(
                 obj_a.id,
                 make_image_input(obj_a.id, Some(alice.id), "revive.png", ImageVisibility::Public, None, base_now + 32),
+                None,
                 base_now + 32,
             )
             .await
@@ -723,6 +724,7 @@ pub async fn run_full_contract_suite(db: Arc<dyn Database>) {
                 base_now + 50,
                 base_now + 50,
             )),
+            None,
         )
         .await
         .expect("create_with_new_object");
@@ -748,6 +750,7 @@ pub async fn run_full_contract_suite(db: Arc<dyn Database>) {
                 make_object_input(Some(alice.id), s1.id, "a/rollback.png", &rollback_blake, base_now + 55),
                 dup_img,
                 None,
+                None,
             )
             .await,
         Err(CoreError::Conflict(_))
@@ -766,6 +769,7 @@ pub async fn run_full_contract_suite(db: Arc<dyn Database>) {
         .create_deduplicated_image(
             obj_a2.id,
             make_image_input(obj_a2.id, Some(alice.id), "dog_photo.png", ImageVisibility::Private, None, base_now + 60),
+            None,
             base_now + 60,
         )
         .await
@@ -779,7 +783,7 @@ pub async fn run_full_contract_suite(db: Arc<dyn Database>) {
     let mut dup_dedup = make_image_input(obj_a2.id, Some(alice.id), "dup2.png", ImageVisibility::Public, None, base_now + 61);
     dup_dedup.short_id = img_1.short_id.clone();
     assert!(matches!(
-        db.images().create_deduplicated_image(obj_a2.id, dup_dedup, base_now + 61).await,
+        db.images().create_deduplicated_image(obj_a2.id, dup_dedup, None, base_now + 61).await,
         Err(CoreError::Conflict(_))
     ));
     assert_eq!(
@@ -843,6 +847,114 @@ pub async fn run_full_contract_suite(db: Arc<dyn Database>) {
             .unwrap()
             .is_none()
     );
+
+    // Atomic album association within upload image transactions (commit & rollback).
+    let atomic_blake = make_hex(0x41);
+    let (atomic_obj, atomic_img, _) = db
+        .images()
+        .create_with_new_object(
+            make_object_input(Some(alice.id), s1.id, "a/atomic.png", &atomic_blake, base_now + 77),
+            make_image_input(0, Some(alice.id), "atomic.png", ImageVisibility::Public, None, base_now + 77),
+            None,
+            Some(album.id),
+        )
+        .await
+        .expect("atomic create_with_new_object with album");
+    assert_eq!(db.albums().list_album_ids_for_image(atomic_img.id).await.unwrap(), vec![album.id]);
+    assert_eq!(db.albums().count_images(album.id).await.unwrap(), 3);
+
+    // Missing album_id rolls back storage_objects, images, and jobs atomically.
+    let missing_alb_blake = make_hex(0x42);
+    let missing_alb_img = make_image_input(
+        0,
+        Some(alice.id),
+        "missing_alb.png",
+        ImageVisibility::Public,
+        None,
+        base_now + 78,
+    );
+    let missing_alb_short = missing_alb_img.short_id.clone();
+    assert!(matches!(
+        db.images()
+            .create_with_new_object(
+                make_object_input(Some(alice.id), s1.id, "a/missing_alb.png", &missing_alb_blake, base_now + 78),
+                missing_alb_img,
+                Some(NewJob::from_payload(
+                    &JobPayload::GenerateVariants { object_id: 0 },
+                    3,
+                    base_now + 78,
+                    base_now + 78,
+                )),
+                Some(999_999),
+            )
+            .await,
+        Err(CoreError::NotFound(_))
+    ));
+    assert!(
+        db.storage_objects()
+            .find_active_by_dedup(alice.id, s1.id, &missing_alb_blake)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        db.images()
+            .find_by_short_id(missing_alb_short.as_str())
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    // Atomic dedup image + album_id commit & rollback.
+    let atomic_dedup_img = db
+        .images()
+        .create_deduplicated_image(
+            atomic_obj.id,
+            make_image_input(atomic_obj.id, Some(alice.id), "atomic_dup.png", ImageVisibility::Public, None, base_now + 79),
+            Some(album.id),
+            base_now + 79,
+        )
+        .await
+        .unwrap()
+        .expect("atomic dedup with album");
+    assert_eq!(db.storage_objects().find_by_id(atomic_obj.id).await.unwrap().unwrap().ref_count, 2);
+    assert_eq!(db.albums().list_album_ids_for_image(atomic_dedup_img.id).await.unwrap(), vec![album.id]);
+    assert_eq!(db.albums().count_images(album.id).await.unwrap(), 4);
+
+    let bad_dedup_img = make_image_input(
+        atomic_obj.id,
+        Some(alice.id),
+        "bad_dedup_alb.png",
+        ImageVisibility::Public,
+        None,
+        base_now + 79,
+    );
+    let bad_dedup_short = bad_dedup_img.short_id.clone();
+    assert!(matches!(
+        db.images()
+            .create_deduplicated_image(atomic_obj.id, bad_dedup_img, Some(999_999), base_now + 79)
+            .await,
+        Err(CoreError::NotFound(_))
+    ));
+    assert_eq!(db.storage_objects().find_by_id(atomic_obj.id).await.unwrap().unwrap().ref_count, 2);
+    assert!(
+        db.images()
+            .find_by_short_id(bad_dedup_short.as_str())
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    // Clean up atomic test images so subsequent assertions stay focused on img_1/img_2.
+    assert!(matches!(
+        db.images().soft_delete_and_release_object(atomic_img.id, Some(alice.id), base_now + 79).await.unwrap(),
+        DeleteImageOutcome::Deleted { .. }
+    ));
+    assert!(matches!(
+        db.images().soft_delete_and_release_object(atomic_dedup_img.id, Some(alice.id), base_now + 79).await.unwrap(),
+        DeleteImageOutcome::Deleted { .. }
+    ));
+    assert_eq!(db.albums().count_images(album.id).await.unwrap(), 2);
 
     // LIKE escaping: "100%" matches "cat_100%.png" only, NOT "dog_photo.png"
     let filtered = db

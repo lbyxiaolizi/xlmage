@@ -249,20 +249,26 @@ pub trait ImageRepo: Send + Sync {
         pagination: Pagination,
     ) -> Result<Page<ImageWithObject>, CoreError>;
     async fn create(&self, input: NewImageRecord) -> Result<ImageRecord, CoreError>;
-    /// Atomically inserts a new physical object, logical image, and optional variant-generation job.
-    /// Returns `CoreError::Conflict` if the per-tenant dedup unique constraint triggers.
+    /// Atomically inserts a new physical object, logical image, optional variant-generation job,
+    /// and optional `album_images` association.
+    /// Returns `CoreError::Conflict` if the per-tenant dedup unique constraint triggers, or
+    /// `CoreError::NotFound` (rolling back the entire transaction) if `album_id` does not exist.
     async fn create_with_new_object(
         &self,
         object: NewStorageObject,
         image: NewImageRecord,
         variant_job: Option<NewJob>,
+        album_id: Option<i64>,
     ) -> Result<(StorageObject, ImageRecord, Option<Job>), CoreError>;
-    /// Atomically increments `ref_count` on an active object and creates a new logical image.
-    /// Returns `Ok(None)` if the object was concurrently transitioned out of `active`.
+    /// Atomically increments `ref_count` on an active object, creates a new logical image, and
+    /// optionally inserts an `album_images` association.
+    /// Returns `Ok(None)` if the object was concurrently transitioned out of `active`, or
+    /// `CoreError::NotFound` (rolling back the ref_count bump and image row) if `album_id` does not exist.
     async fn create_deduplicated_image(
         &self,
         object_id: i64,
         image: NewImageRecord,
+        album_id: Option<i64>,
         now_ms: TimestampMs,
     ) -> Result<Option<ImageRecord>, CoreError>;
     async fn update(
