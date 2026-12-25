@@ -17,6 +17,7 @@
 //!   (`/api/*`, `/i/*`, `/s/*`, `/r/*`) **MUST** return `404 Not Found`, never `200 index.html`.
 //! - Strictly omits `COOP` / `COEP` headers so external CDN/OSS previews never break.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::io::Write as _;
 use std::sync::OnceLock;
@@ -68,6 +69,13 @@ fn make_etag_pair(bytes: &[u8], suffix: &str) -> (HeaderValue, String) {
     (header_val, etag_str)
 }
 
+fn embedded_bytes(data: Cow<'static, [u8]>) -> Bytes {
+    match data {
+        Cow::Borrowed(bytes) => Bytes::from_static(bytes),
+        Cow::Owned(bytes) => Bytes::from(bytes),
+    }
+}
+
 fn build_asset_cache() -> HashMap<String, PrecomputedAsset> {
     let mut map = HashMap::new();
     for raw_path in AdminAssets::iter() {
@@ -78,13 +86,13 @@ fn build_asset_cache() -> HashMap<String, PrecomputedAsset> {
         let Some(asset) = AdminAssets::get(path) else {
             continue;
         };
-        let raw = Bytes::from(asset.data.into_owned());
+        let raw = embedded_bytes(asset.data);
         let (etag_raw, etag_raw_str) = make_etag_pair(&raw, "");
 
         let gz_path = format!("{path}.gz");
         let (gzip, etag_gz) = match AdminAssets::get(&gz_path) {
             Some(gz_asset) => {
-                let gz_bytes = Bytes::from(gz_asset.data.into_owned());
+                let gz_bytes = embedded_bytes(gz_asset.data);
                 let pair = make_etag_pair(&gz_bytes, "-gz");
                 (Some(gz_bytes), Some(pair))
             }
@@ -539,11 +547,23 @@ fn guess_mime(path: &str) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::{
-        accepts_gzip, build_negotiated_response, compile_cached_index_html, inject_site_meta,
-        make_etag_pair, matches_if_none_match,
+        accepts_gzip, build_negotiated_response, compile_cached_index_html, embedded_bytes,
+        inject_site_meta, make_etag_pair, matches_if_none_match,
     };
     use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
     use bytes::Bytes;
+    use std::borrow::Cow;
+
+    #[test]
+    fn embedded_bytes_reuses_static_slice_without_copy() {
+        static RAW: &[u8] = b"xlmage-static-asset";
+        let borrowed = embedded_bytes(Cow::Borrowed(RAW));
+        assert_eq!(borrowed.as_ptr(), RAW.as_ptr());
+        assert_eq!(borrowed.as_ref(), RAW);
+
+        let owned = embedded_bytes(Cow::Owned(RAW.to_vec()));
+        assert_eq!(owned.as_ref(), RAW);
+    }
 
     #[test]
     fn inject_site_meta_replaces_title_and_existing_description_with_escaping() {
