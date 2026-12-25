@@ -331,6 +331,15 @@ pub trait JobRepo: Send + Sync {
         lease_ms: i64,
         now_ms: TimestampMs,
     ) -> Result<Vec<Job>, CoreError>;
+    /// Extends a running job's lease if still owned by `worker_id`.
+    /// Returns `true` if the lease was renewed, `false` if lost or no longer `running`.
+    async fn renew_lease(
+        &self,
+        job_id: i64,
+        worker_id: &str,
+        now_ms: TimestampMs,
+        lease_ms: i64,
+    ) -> Result<bool, CoreError>;
     async fn complete(
         &self,
         job_id: i64,

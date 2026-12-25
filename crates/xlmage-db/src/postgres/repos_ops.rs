@@ -182,6 +182,29 @@ impl JobRepo for PgJobRepo {
         Ok(jobs)
     }
 
+    async fn renew_lease(
+        &self,
+        job_id: i64,
+        worker_id: &str,
+        now_ms: TimestampMs,
+        lease_ms: i64,
+    ) -> Result<bool, CoreError> {
+        let locked_until = now_ms.saturating_add(lease_ms.max(1));
+        let res = sqlx::query(
+            "UPDATE jobs
+            SET locked_until = $1, updated_at = $2
+            WHERE id = $3 AND state = 'running' AND locked_by = $4",
+        )
+        .bind(locked_until)
+        .bind(now_ms)
+        .bind(job_id)
+        .bind(worker_id)
+        .execute(&self.pool)
+        .await
+        .map_err(map_sqlx_error)?;
+        Ok(res.rows_affected() > 0)
+    }
+
     async fn complete(
         &self,
         job_id: i64,

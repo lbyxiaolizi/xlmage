@@ -7,10 +7,12 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use xlmage_core::config::DatabaseConfig;
-use xlmage_core::model::{NewImageVariant, NewStorageObject, NewStorageStrategy};
+use xlmage_core::model::{
+    JobPayload, NewImageVariant, NewJob, NewStorageObject, NewStorageStrategy,
+};
 use xlmage_core::repo::Database;
 use xlmage_db::{DatabaseHandle, connect_from_config};
-use xlmage_shared::{KeyTemplate, StorageDriver, VariantKey};
+use xlmage_shared::{JobState, KeyTemplate, StorageDriver, VariantKey};
 
 struct TempSqliteFile {
     path: PathBuf,
@@ -311,6 +313,63 @@ async fn sqlite_variant_upsert_batch_returning_replaced_is_atomic() {
         .await
         .expect("swap batch");
     assert!(r3.is_empty());
+
+    handle.close().await;
+}
+
+#[tokio::test]
+async fn sqlite_job_renew_lease_checks_owner_and_running_state() {
+    let temp = TempSqliteFile::new("job_renew_lease");
+    let cfg = DatabaseConfig {
+        url: temp.url(),
+        max_connections: 4,
+    };
+    let handle = connect_from_config(&cfg).await.expect("connect sqlite");
+    handle.migrate().await.expect("migrate");
+    let db: Arc<dyn Database> = Arc::new(handle.clone());
+    let now = 1_797_600_000_000_i64;
+
+    let queued = db
+        .jobs()
+        .enqueue(NewJob::from_payload(
+            &JobPayload::GenerateVariants { object_id: 1 },
+            3,
+            now,
+            now,
+        ))
+        .await
+        .expect("enqueue");
+
+    // Queued job cannot be renewed.
+    assert!(!db.jobs().renew_lease(queued.id, "w-a", now + 100, 5_000).await.unwrap());
+    // Nonexistent job returns false.
+    assert!(!db.jobs().renew_lease(999_999, "w-a", now + 100, 5_000).await.unwrap());
+
+    let claimed = db
+        .jobs()
+        .claim_next_jobs("w-a", 1, 5_000, now)
+        .await
+        .expect("claim");
+    let job = &claimed[0];
+    assert_eq!(job.locked_until, Some(now + 5_000));
+
+    // Wrong worker cannot renew and does not modify locked_until.
+    assert!(!db.jobs().renew_lease(job.id, "w-b", now + 2_000, 10_000).await.unwrap());
+    assert_eq!(
+        db.jobs().find_by_id(job.id).await.unwrap().unwrap().locked_until,
+        Some(now + 5_000)
+    );
+
+    // Owning worker renews and extends locked_until + updated_at.
+    assert!(db.jobs().renew_lease(job.id, "w-a", now + 2_000, 10_000).await.unwrap());
+    let renewed = db.jobs().find_by_id(job.id).await.unwrap().unwrap();
+    assert_eq!(renewed.state, JobState::Running);
+    assert_eq!(renewed.locked_until, Some(now + 12_000));
+    assert_eq!(renewed.updated_at, now + 2_000);
+
+    // After completion, renew_lease returns false.
+    assert!(db.jobs().complete(job.id, "w-a", now + 3_000).await.unwrap());
+    assert!(!db.jobs().renew_lease(job.id, "w-a", now + 4_000, 10_000).await.unwrap());
 
     handle.close().await;
 }

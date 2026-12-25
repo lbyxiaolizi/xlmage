@@ -6,14 +6,15 @@
 //! - Lease recovery (`requeue_expired_leases`) on startup and periodically.
 //! - Periodic TTL sweep (`sweep_expired_images` + reference-count release).
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
 use tokio::task::{JoinHandle, JoinSet};
 use xlmage_core::security::generate_object_uuid;
 use xlmage_core::{
-    ByteStream, CoreError, DeleteImageOutcome, Job, JobPayload, NewImageVariant, PutObjectRequest,
-    VariantSpec, compute_job_backoff_ms, now_utc_ms,
+    ByteStream, CoreError, DeleteImageOutcome, Job, JobPayload, JobRepo, NewImageVariant,
+    PutObjectRequest, VariantSpec, compute_job_backoff_ms, now_utc_ms,
 };
 use xlmage_shared::{StorageObjectState, VariantKey, is_svg_mime};
 
@@ -30,6 +31,70 @@ const IDLE_POLL_INTERVAL: Duration = Duration::from_millis(500);
 
 /// Interval between expired-lease recovery sweeps.
 const LEASE_SWEEP_INTERVAL: Duration = Duration::from_secs(30);
+
+/// Lower bound for periodic job lease renewal heartbeats.
+const MIN_LEASE_RENEW_INTERVAL: Duration = Duration::from_millis(20);
+
+fn lease_renew_interval(lease_ms: i64) -> Duration {
+    let third_ms = (lease_ms.max(1) / 3).max(1) as u64;
+    Duration::from_millis(third_ms).max(MIN_LEASE_RENEW_INTERVAL)
+}
+
+/// Drop guard that aborts the background lease-renewal heartbeat task when dropped.
+struct LeaseRenewalGuard {
+    handle: Option<JoinHandle<()>>,
+}
+
+impl LeaseRenewalGuard {
+    fn spawn(jobs: Arc<dyn JobRepo>, job_id: i64, worker_id: String, lease_ms: i64) -> Self {
+        let period = lease_renew_interval(lease_ms);
+        let handle = tokio::spawn(async move {
+            let mut ticker = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                ticker.tick().await;
+                let now_ms = now_utc_ms();
+                match jobs.renew_lease(job_id, &worker_id, now_ms, lease_ms).await {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        tracing::warn!(
+                            job_id,
+                            worker_id = %worker_id,
+                            "job lease renewal returned false (lease lost or job no longer running)"
+                        );
+                        break;
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            job_id,
+                            worker_id = %worker_id,
+                            error = %err,
+                            "job lease renewal failed"
+                        );
+                    }
+                }
+            }
+        });
+        Self {
+            handle: Some(handle),
+        }
+    }
+
+    async fn stop(mut self) {
+        if let Some(handle) = self.handle.take() {
+            handle.abort();
+            let _ = handle.await;
+        }
+    }
+}
+
+impl Drop for LeaseRenewalGuard {
+    fn drop(&mut self) {
+        if let Some(handle) = self.handle.take() {
+            handle.abort();
+        }
+    }
+}
 
 /// Spawns configured job worker tasks and the TTL expiration sweep task.
 pub fn spawn_background_workers(state: AppState) -> Vec<JoinHandle<()>> {
@@ -107,6 +172,23 @@ async fn run_job_worker_loop(state: AppState, worker_id: String) {
 }
 
 async fn process_single_job(state: &AppState, worker_id: &str, job: &Job) {
+    process_single_job_with_lease(state, worker_id, job, JOB_LEASE_MS).await;
+}
+
+/// Executes a claimed job while periodically renewing its lease until execution finishes.
+pub async fn process_single_job_with_lease(
+    state: &AppState,
+    worker_id: &str,
+    job: &Job,
+    lease_ms: i64,
+) {
+    let lease_guard = LeaseRenewalGuard::spawn(
+        state.repos.jobs.clone(),
+        job.id,
+        worker_id.to_string(),
+        lease_ms,
+    );
+
     let result = match serde_json::from_value::<JobPayload>(job.payload_json.clone()) {
         Ok(JobPayload::GenerateVariants { object_id }) => {
             handle_generate_variants(state, object_id).await
@@ -116,6 +198,9 @@ async fn process_single_job(state: &AppState, worker_id: &str, job: &Job) {
         }
         Err(err) => Err(CoreError::InvalidRequest(format!("invalid job payload: {err}"))),
     };
+
+    // Stop renewal before transitioning the job out of `running`.
+    lease_guard.stop().await;
 
     let now_ms = now_utc_ms();
     match result {

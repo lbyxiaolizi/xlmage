@@ -7,10 +7,12 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use xlmage_core::config::DatabaseConfig;
-use xlmage_core::model::{NewImageVariant, NewStorageObject, NewStorageStrategy};
+use xlmage_core::model::{
+    JobPayload, NewImageVariant, NewJob, NewStorageObject, NewStorageStrategy,
+};
 use xlmage_core::repo::Database;
 use xlmage_db::{connect_from_config, connect_postgres};
-use xlmage_shared::{KeyTemplate, StorageDriver, VariantKey};
+use xlmage_shared::{JobState, KeyTemplate, StorageDriver, VariantKey};
 
 struct EphemeralPgContainer {
     name: String,
@@ -274,6 +276,40 @@ async fn postgres_full_contract_suite() {
         .await
         .expect("pg swap batch");
     assert!(r3.is_empty());
+
+    // Verify job lease renewal extends locked_until for owner and rejects other workers / non-running jobs.
+    let queued = db
+        .jobs()
+        .enqueue(NewJob::from_payload(
+            &JobPayload::GenerateVariants { object_id: 42 },
+            3,
+            now,
+            now,
+        ))
+        .await
+        .expect("pg enqueue");
+    assert!(!db.jobs().renew_lease(queued.id, "pg-a", now + 100, 5_000).await.unwrap());
+    assert!(!db.jobs().renew_lease(999_999, "pg-a", now + 100, 5_000).await.unwrap());
+
+    let claimed = db
+        .jobs()
+        .claim_next_jobs("pg-a", 1, 5_000, now)
+        .await
+        .expect("pg claim");
+    let job = &claimed[0];
+    assert_eq!(job.locked_until, Some(now + 5_000));
+    assert!(!db.jobs().renew_lease(job.id, "pg-b", now + 2_000, 10_000).await.unwrap());
+    assert_eq!(
+        db.jobs().find_by_id(job.id).await.unwrap().unwrap().locked_until,
+        Some(now + 5_000)
+    );
+    assert!(db.jobs().renew_lease(job.id, "pg-a", now + 2_000, 10_000).await.unwrap());
+    let renewed = db.jobs().find_by_id(job.id).await.unwrap().unwrap();
+    assert_eq!(renewed.state, JobState::Running);
+    assert_eq!(renewed.locked_until, Some(now + 12_000));
+    assert_eq!(renewed.updated_at, now + 2_000);
+    assert!(db.jobs().complete(job.id, "pg-a", now + 3_000).await.unwrap());
+    assert!(!db.jobs().renew_lease(job.id, "pg-a", now + 4_000, 10_000).await.unwrap());
 
     handle.close().await;
 }

@@ -4,24 +4,31 @@ use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use bytes::Bytes;
 use image::{ImageFormat, Rgba, RgbaImage};
+use tokio::sync::Notify;
 use xlmage_core::config::{
     AppConfig, DatabaseConfig, MediaConfig, SecurityConfig, ServerConfig, WorkerConfig,
 };
-use xlmage_core::model::{
-    DecrementRefOutcome, ImageVariant, NewImageVariant, NewStorageObject, NewStorageStrategy,
-    StorageObject,
+use xlmage_core::media::{
+    DetectedMedia, GeneratedVariant, ImageDimensions, MediaLimits, MediaProcessor,
+    ProcessImageOptions, ProcessedImage, VariantSpec,
 };
-use xlmage_core::repo::{ImageVariantRepo, StorageObjectRepo};
+use xlmage_core::model::{
+    DecrementRefOutcome, ImageVariant, Job, JobFailureOutcome, JobPayload, NewImageVariant, NewJob,
+    NewStorageObject, NewStorageStrategy, Page, Pagination, StorageObject,
+};
+use xlmage_core::repo::{ImageVariantRepo, JobRepo, StorageObjectRepo};
 use xlmage_core::security::{blake3_hex, generate_master_key_base64, sha256_hex};
 use xlmage_core::storage::PutObjectRequest;
 use xlmage_core::{CoreError, TimestampMs, now_utc_ms};
 use xlmage_server::{AppState, init_state, worker};
 use xlmage_shared::{
-    KeyTemplate, LocalStorageConfig, StorageDriver, StorageDriverConfig, VariantKey,
+    JobState, JobType, KeyTemplate, LocalStorageConfig, StorageDriver, StorageDriverConfig,
+    VariantKey,
 };
 
 static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -445,4 +452,309 @@ async fn generate_variants_retry_deletes_superseded_keys_and_retains_new_keys() 
         2,
         "only the 2 active variant files should remain, found: {variant_files:?}"
     );
+}
+
+struct TrackingJobRepo {
+    inner: Arc<dyn JobRepo>,
+    renew_calls: AtomicUsize,
+    force_false: bool,
+    renewed_notify: Arc<Notify>,
+}
+
+#[async_trait]
+impl JobRepo for TrackingJobRepo {
+    async fn enqueue(&self, input: NewJob) -> Result<Job, CoreError> {
+        self.inner.enqueue(input).await
+    }
+
+    async fn claim_next_jobs(
+        &self,
+        worker_id: &str,
+        limit: usize,
+        lease_ms: i64,
+        now_ms: TimestampMs,
+    ) -> Result<Vec<Job>, CoreError> {
+        self.inner
+            .claim_next_jobs(worker_id, limit, lease_ms, now_ms)
+            .await
+    }
+
+    async fn renew_lease(
+        &self,
+        job_id: i64,
+        worker_id: &str,
+        now_ms: TimestampMs,
+        lease_ms: i64,
+    ) -> Result<bool, CoreError> {
+        self.renew_calls.fetch_add(1, Ordering::SeqCst);
+        let ok = if self.force_false {
+            false
+        } else {
+            self.inner
+                .renew_lease(job_id, worker_id, now_ms, lease_ms)
+                .await?
+        };
+        self.renewed_notify.notify_waiters();
+        Ok(ok)
+    }
+
+    async fn complete(
+        &self,
+        job_id: i64,
+        worker_id: &str,
+        now_ms: TimestampMs,
+    ) -> Result<bool, CoreError> {
+        self.inner.complete(job_id, worker_id, now_ms).await
+    }
+
+    async fn fail_with_backoff(
+        &self,
+        job_id: i64,
+        worker_id: &str,
+        error_msg: &str,
+        next_run_after: TimestampMs,
+        now_ms: TimestampMs,
+    ) -> Result<JobFailureOutcome, CoreError> {
+        self.inner
+            .fail_with_backoff(job_id, worker_id, error_msg, next_run_after, now_ms)
+            .await
+    }
+
+    async fn requeue_expired_leases(&self, now_ms: TimestampMs) -> Result<u64, CoreError> {
+        self.inner.requeue_expired_leases(now_ms).await
+    }
+
+    async fn retry_failed(
+        &self,
+        job_id: i64,
+        now_ms: TimestampMs,
+    ) -> Result<Option<Job>, CoreError> {
+        self.inner.retry_failed(job_id, now_ms).await
+    }
+
+    async fn find_by_id(&self, job_id: i64) -> Result<Option<Job>, CoreError> {
+        self.inner.find_by_id(job_id).await
+    }
+
+    async fn list(
+        &self,
+        state: Option<JobState>,
+        job_type: Option<JobType>,
+        pagination: Pagination,
+    ) -> Result<Page<Job>, CoreError> {
+        self.inner.list(state, job_type, pagination).await
+    }
+}
+
+struct GatedMediaProcessor {
+    inner: Arc<dyn MediaProcessor>,
+    started: Arc<Notify>,
+    release: Arc<Notify>,
+}
+
+#[async_trait]
+impl MediaProcessor for GatedMediaProcessor {
+    fn detect_media(&self, header: &[u8]) -> Result<DetectedMedia, CoreError> {
+        self.inner.detect_media(header)
+    }
+
+    fn probe_dimensions(
+        &self,
+        bytes: &[u8],
+        limits: &MediaLimits,
+    ) -> Result<ImageDimensions, CoreError> {
+        self.inner.probe_dimensions(bytes, limits)
+    }
+
+    async fn process_upload(
+        &self,
+        input: Bytes,
+        opts: ProcessImageOptions,
+    ) -> Result<ProcessedImage, CoreError> {
+        self.inner.process_upload(input, opts).await
+    }
+
+    async fn generate_variant(
+        &self,
+        input: Bytes,
+        variant: VariantKey,
+        max_px: u32,
+        quality: u8,
+        limits: &MediaLimits,
+    ) -> Result<GeneratedVariant, CoreError> {
+        self.inner
+            .generate_variant(input, variant, max_px, quality, limits)
+            .await
+    }
+
+    async fn generate_variants_batch(
+        &self,
+        input: Bytes,
+        specs: Vec<VariantSpec>,
+        limits: &MediaLimits,
+    ) -> Result<Vec<GeneratedVariant>, CoreError> {
+        self.started.notify_waiters();
+        self.release.notified().await;
+        self.inner
+            .generate_variants_batch(input, specs, limits)
+            .await
+    }
+}
+
+#[tokio::test]
+async fn worker_renews_job_lease_while_running_and_stops_after_completion() {
+    let (_ws, mut state, obj) = setup_state_with_object("lease_renew").await;
+    let renewed_notify = Arc::new(Notify::new());
+    let tracking_jobs = Arc::new(TrackingJobRepo {
+        inner: state.repos.jobs.clone(),
+        renew_calls: AtomicUsize::new(0),
+        force_false: false,
+        renewed_notify: renewed_notify.clone(),
+    });
+    state.repos.jobs = tracking_jobs.clone();
+
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    state.media = Arc::new(GatedMediaProcessor {
+        inner: state.media.clone(),
+        started: started.clone(),
+        release: release.clone(),
+    });
+
+    let now = now_utc_ms();
+    let lease_ms = 120_i64;
+    state
+        .repos
+        .jobs
+        .enqueue(NewJob::from_payload(
+            &JobPayload::GenerateVariants { object_id: obj.id },
+            3,
+            now,
+            now,
+        ))
+        .await
+        .expect("enqueue job");
+    let claimed = state
+        .repos
+        .jobs
+        .claim_next_jobs("worker-lease-1", 1, lease_ms, now)
+        .await
+        .expect("claim job");
+    let job = claimed[0].clone();
+    let initial_locked_until = job.locked_until.expect("initial locked_until");
+
+    let state_task = state.clone();
+    let job_task = job.clone();
+    let worker_handle = tokio::spawn(async move {
+        worker::process_single_job_with_lease(&state_task, "worker-lease-1", &job_task, lease_ms)
+            .await;
+    });
+
+    started.notified().await;
+    // Wait for at least two periodic lease renewals (~80ms with 40ms interval).
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while tracking_jobs.renew_calls.load(Ordering::SeqCst) < 2 {
+            renewed_notify.notified().await;
+        }
+    })
+    .await
+    .expect("expected periodic lease renewals while job is running");
+
+    let mid_job = state
+        .repos
+        .jobs
+        .find_by_id(job.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(mid_job.state, JobState::Running);
+    assert!(
+        mid_job.locked_until.unwrap() > initial_locked_until,
+        "expected locked_until ({:?}) to extend beyond initial ({initial_locked_until})",
+        mid_job.locked_until
+    );
+
+    release.notify_waiters();
+    worker_handle.await.expect("worker task finished");
+
+    let finished_job = state
+        .repos
+        .jobs
+        .find_by_id(job.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(finished_job.state, JobState::Done);
+
+    let count_at_completion = tracking_jobs.renew_calls.load(Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_millis(160)).await;
+    assert_eq!(
+        tracking_jobs.renew_calls.load(Ordering::SeqCst),
+        count_at_completion,
+        "lease renewal heartbeat must stop immediately after job completion"
+    );
+}
+
+#[tokio::test]
+async fn worker_stops_heartbeat_when_renew_lease_returns_false() {
+    let (_ws, mut state, obj) = setup_state_with_object("lease_lost").await;
+    let renewed_notify = Arc::new(Notify::new());
+    let tracking_jobs = Arc::new(TrackingJobRepo {
+        inner: state.repos.jobs.clone(),
+        renew_calls: AtomicUsize::new(0),
+        force_false: true,
+        renewed_notify: renewed_notify.clone(),
+    });
+    state.repos.jobs = tracking_jobs.clone();
+
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    state.media = Arc::new(GatedMediaProcessor {
+        inner: state.media.clone(),
+        started: started.clone(),
+        release: release.clone(),
+    });
+
+    let now = now_utc_ms();
+    let lease_ms = 90_i64;
+    state
+        .repos
+        .jobs
+        .enqueue(NewJob::from_payload(
+            &JobPayload::GenerateVariants { object_id: obj.id },
+            3,
+            now,
+            now,
+        ))
+        .await
+        .expect("enqueue job");
+    let job = state
+        .repos
+        .jobs
+        .claim_next_jobs("worker-lease-2", 1, lease_ms, now)
+        .await
+        .expect("claim job")[0]
+        .clone();
+
+    let state_task = state.clone();
+    let job_task = job.clone();
+    let worker_handle = tokio::spawn(async move {
+        worker::process_single_job_with_lease(&state_task, "worker-lease-2", &job_task, lease_ms)
+            .await;
+    });
+
+    started.notified().await;
+    tokio::time::timeout(Duration::from_secs(2), renewed_notify.notified())
+        .await
+        .expect("expected first renewal attempt");
+    // Give time for several ticks to confirm the loop exited after Ok(false).
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert_eq!(
+        tracking_jobs.renew_calls.load(Ordering::SeqCst),
+        1,
+        "heartbeat should stop after renew_lease returns false"
+    );
+
+    release.notify_waiters();
+    worker_handle.await.expect("worker task finished cleanly");
 }
