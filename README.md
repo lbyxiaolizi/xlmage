@@ -5,7 +5,7 @@
 - **版本**：`v0.1.0`
 - **工具链**：Rust `1.100.1`（[rust-toolchain.toml](rust-toolchain.toml)），MSRV `>= 1.95`
 - **协议**：**MIT + No Capture License（MITNC-1.1）**（`LicenseRef-MITNC-1.1`，源码可用协议，详见 [LICENSE](LICENSE)）
-- **文档**：[架构与设计规范](docs/design.md) ｜ [基准测试记录](docs/benchmarks.md)
+- **文档**：[文档中心](docs/README.md) ｜ [配置](docs/configuration.md) ｜ [部署运维](docs/deployment.md) ｜ [API 与 CLI](docs/api.md) ｜ [安全模型](docs/security.md) ｜ [开发指南](docs/development.md) ｜ [基准测试](docs/benchmarks.md)
 
 ## 核心特性
 

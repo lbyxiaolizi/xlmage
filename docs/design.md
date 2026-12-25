@@ -1,9 +1,9 @@
 # xlmage 系统设计文档（Architecture & Technical Design）
 
-> **文档状态**：初稿（待架构审阅与跨文档一致性复核）  
+> **文档状态**：立项架构设计文档（历史基线；当前实现的使用、配置、部署、API、安全与开发文档请以 [文档中心](README.md) 为准）  
 > **基准日期**：2026-12-19  
-> **适用范围**：`xlmage` 服务端、嵌入式 Web 界面、同二进制 CLI 及双数据库 Schema（指导编码开工，本阶段不建 Cargo 工程、不写业务代码）  
-> **开源协议**：**待定（TBD）**（后续由项目维护者拍板前，文档不擅自指定 MIT/Apache-2.0/GPL）
+> **适用范围**：`xlmage` 服务端、嵌入式 Web 界面、同二进制 CLI 及双数据库 Schema  
+> **许可协议**：**MIT + No Capture License（MITNC-1.1）**（`LicenseRef-MITNC-1.1`，源码可用协议，详见 [LICENSE](../LICENSE)）
 
 ---
 
@@ -16,7 +16,7 @@
 | **前端架构** | **`Leptos 0.8`（路线 ②：混合纯 Rust）** | `askama 0.16.1` 服务端直出公网看图页/分享页/错误页（零 JS/WASM 首屏 + 动态 OG meta）；仅 `/admin` 管理后台与批量上传器采用 **`Leptos 0.8` CSR**（经 `rust-embed 8.14.0` 打入单二进制） |
 | **桌面客户端** | **无自研桌面客户端（排除 Tauri）** | 专注服务端 API、后台一键导出配置文件与同二进制 CLI，零插件对接 ShareX / PicGo / PicList / uPic / Typora |
 | **数据库** | **`[MVP]` `SQLite + PostgreSQL`（`sqlx 0.9.1`）；`[V1]` 预留 `mysql` feature** | 优先 **`sqlx 0.9.1`**（`transact-rs`，**MSRV `1.94+`**，`SqlSafeStr`）；采用分目录迁移 + `Repository` Trait 实现，禁用 `AnyPool`，**不引入 `sea-orm`**；MySQL 8.0+ / MariaDB 按路线 A 仅做方言死锁规避与可插拔预留（不阻塞 MVP）；附 `sqlx 0.8.x` 旧工具链退路 |
-| **开源协议** | **待定（TBD）** | 仓库初始化前待确认；保持前后端同仓、可复现构建 |
+| **许可协议** | **`MITNC-1.1`**（`LicenseRef-MITNC-1.1`） | 源码可用协议（非 OSI 开源），详见仓库根目录 [LICENSE](../LICENSE) |
 
 ### 1.2 项目目标与非目标
 
