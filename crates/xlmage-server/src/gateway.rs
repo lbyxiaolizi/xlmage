@@ -355,8 +355,10 @@ pub async fn stream_object_or_variant_with_head(
         && !fallback_no_store
         && known_size.is_some_and(|n| n <= MEDIA_RAM_CACHE_MAX_BYTES);
 
-    // Handle HTTP byte Range requests when total object size is known.
-    if let Some(total) = known_size {
+    // Handle HTTP byte Range requests when total object size is known and If-Range passes.
+    if let Some(total) = known_size
+        && matches_if_range(headers, &etag)
+    {
         match parse_single_byte_range(headers, total) {
             RangeParse::Unsatisfiable => return range_not_satisfiable_response(total),
             RangeParse::Single { start, end } => {
@@ -556,6 +558,36 @@ fn range_not_satisfiable_response(total: u64) -> Response {
     resp
 }
 
+/// Validates RFC 9110 §13.1.5 `If-Range` using strong ETag comparison.
+///
+/// Returns `true` when no `If-Range` header is present or when its single value is a
+/// strong entity-tag equal to `etag`. Weak entity-tags (`W/...`), mismatching ETags,
+/// HTTP-dates (no `Last-Modified` validator is emitted for immutable media), and
+/// malformed/multiple `If-Range` headers return `false`, instructing the caller to
+/// ignore `Range` and return full `200 OK`.
+fn matches_if_range(headers: &HeaderMap, etag: &str) -> bool {
+    let mut values = headers.get_all(header::IF_RANGE).iter();
+    let Some(first) = values.next() else {
+        return true;
+    };
+    if values.next().is_some() {
+        return false;
+    }
+    let Ok(raw) = first.to_str() else {
+        return false;
+    };
+    let candidate = raw.trim();
+    let target = etag.trim();
+    if !is_strong_etag(candidate) || !is_strong_etag(target) {
+        return false;
+    }
+    candidate == target
+}
+
+fn is_strong_etag(value: &str) -> bool {
+    value.len() >= 2 && value.starts_with('"') && value.ends_with('"')
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RangeParse {
     None,
@@ -634,8 +666,155 @@ fn parse_single_byte_range(headers: &HeaderMap, total: u64) -> RangeParse {
 
 #[cfg(test)]
 mod tests {
-    use super::{RangeParse, parse_single_byte_range};
+    use super::{
+        RangeParse, load_or_populate_ram_cache, matches_if_range, parse_single_byte_range,
+    };
+    use crate::state::{CacheBundle, MEDIA_RAM_CACHE_MAX_BYTES};
+    use async_trait::async_trait;
     use axum::http::{HeaderMap, HeaderValue, header};
+    use bytes::Bytes;
+    use futures_core::Stream;
+    use moka::future::Cache;
+    use std::pin::Pin;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::task::{Context, Poll};
+    use std::time::Duration;
+    use xlmage_core::storage::{
+        ByteStream, ObjectMetadata, PresignedUrl, PutObjectRequest, StorageBackend,
+        StorageCapability,
+    };
+    use xlmage_core::CoreError;
+    use xlmage_shared::StorageDriver;
+
+    struct SliceStream {
+        chunks: Vec<Result<Bytes, CoreError>>,
+        index: usize,
+    }
+
+    impl Stream for SliceStream {
+        type Item = Result<Bytes, CoreError>;
+
+        fn poll_next(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+            let idx = self.index;
+            if idx < self.chunks.len() {
+                let item = std::mem::replace(&mut self.chunks[idx], Ok(Bytes::new()));
+                self.index = idx + 1;
+                Poll::Ready(Some(item))
+            } else {
+                Poll::Ready(None)
+            }
+        }
+    }
+
+    struct CountingBackend {
+        payload: Bytes,
+        chunk_size: usize,
+        delay: Duration,
+        fail_next: AtomicBool,
+        get_stream_calls: AtomicUsize,
+    }
+
+    impl CountingBackend {
+        fn new(payload: Bytes, chunk_size: usize, delay: Duration) -> Self {
+            Self {
+                payload,
+                chunk_size: chunk_size.max(1),
+                delay,
+                fail_next: AtomicBool::new(false),
+                get_stream_calls: AtomicUsize::new(0),
+            }
+        }
+
+        fn calls(&self) -> usize {
+            self.get_stream_calls.load(Ordering::SeqCst)
+        }
+    }
+
+    #[async_trait]
+    impl StorageBackend for CountingBackend {
+        fn strategy_id(&self) -> i64 {
+            1
+        }
+
+        fn driver(&self) -> StorageDriver {
+            StorageDriver::Local
+        }
+
+        fn capability(&self) -> StorageCapability {
+            StorageCapability::default()
+        }
+
+        async fn put_stream(
+            &self,
+            _req: PutObjectRequest,
+            _stream: ByteStream,
+        ) -> Result<(), CoreError> {
+            unimplemented!()
+        }
+
+        async fn put_bytes(&self, _req: PutObjectRequest, _data: Bytes) -> Result<(), CoreError> {
+            unimplemented!()
+        }
+
+        async fn get_stream(&self, _key: &str) -> Result<ByteStream, CoreError> {
+            self.get_stream_calls.fetch_add(1, Ordering::SeqCst);
+            if !self.delay.is_zero() {
+                tokio::time::sleep(self.delay).await;
+            }
+            if self.fail_next.swap(false, Ordering::SeqCst) {
+                return Err(CoreError::Storage("transient read failure".to_string()));
+            }
+            let mut chunks = Vec::new();
+            let mut offset = 0;
+            while offset < self.payload.len() {
+                let end = (offset + self.chunk_size).min(self.payload.len());
+                chunks.push(Ok(self.payload.slice(offset..end)));
+                offset = end;
+            }
+            Ok(Box::pin(SliceStream { chunks, index: 0 }))
+        }
+
+        async fn head(&self, _key: &str) -> Result<Option<ObjectMetadata>, CoreError> {
+            Ok(Some(ObjectMetadata {
+                size_bytes: self.payload.len() as u64,
+                content_type: Some("image/png".to_string()),
+                etag: None,
+            }))
+        }
+
+        async fn delete(&self, _key: &str) -> Result<(), CoreError> {
+            Ok(())
+        }
+
+        async fn presign_get(
+            &self,
+            _key: &str,
+            _expires_secs: u64,
+            _response_content_type: Option<&str>,
+        ) -> Result<Option<PresignedUrl>, CoreError> {
+            Ok(None)
+        }
+
+        async fn presign_put(
+            &self,
+            _req: PutObjectRequest,
+            _expires_secs: u64,
+        ) -> Result<Option<PresignedUrl>, CoreError> {
+            Ok(None)
+        }
+
+        async fn health_check(&self) -> Result<(), CoreError> {
+            Ok(())
+        }
+    }
+
+    fn test_media_cache() -> Cache<String, Bytes> {
+        Cache::builder()
+            .max_capacity(4 * 1024 * 1024)
+            .weigher(|_k: &String, v: &Bytes| v.len().clamp(1, u32::MAX as usize) as u32)
+            .build()
+    }
 
     #[test]
     fn parse_single_byte_range_handles_valid_suffix_and_unsatisfiable() {
@@ -647,6 +826,12 @@ mod tests {
         assert_eq!(
             parse_single_byte_range(&h, 100),
             RangeParse::Single { start: 0, end: 9 }
+        );
+
+        h.insert(header::RANGE, HeaderValue::from_static("bytes=99-99"));
+        assert_eq!(
+            parse_single_byte_range(&h, 100),
+            RangeParse::Single { start: 99, end: 99 }
         );
 
         h.insert(header::RANGE, HeaderValue::from_static("bytes=80-999"));
@@ -667,6 +852,18 @@ mod tests {
             RangeParse::Single { start: 84, end: 99 }
         );
 
+        h.insert(header::RANGE, HeaderValue::from_static("bytes=-9999"));
+        assert_eq!(
+            parse_single_byte_range(&h, 100),
+            RangeParse::Single { start: 0, end: 99 }
+        );
+
+        h.insert(header::RANGE, HeaderValue::from_static("bytes=-0"));
+        assert_eq!(parse_single_byte_range(&h, 100), RangeParse::Unsatisfiable);
+
+        h.insert(header::RANGE, HeaderValue::from_static("bytes=0-0"));
+        assert_eq!(parse_single_byte_range(&h, 0), RangeParse::Unsatisfiable);
+
         h.insert(header::RANGE, HeaderValue::from_static("bytes=100-105"));
         assert_eq!(parse_single_byte_range(&h, 100), RangeParse::Unsatisfiable);
 
@@ -675,5 +872,192 @@ mod tests {
 
         h.insert(header::RANGE, HeaderValue::from_static("bytes=0-1, 4-5"));
         assert_eq!(parse_single_byte_range(&h, 100), RangeParse::Ignore);
+
+        h.append(header::RANGE, HeaderValue::from_static("bytes=2-3"));
+        assert_eq!(parse_single_byte_range(&h, 100), RangeParse::Ignore);
+    }
+
+    #[test]
+    fn matches_if_range_enforces_strong_etag_comparison() {
+        let etag = "\"abc123def456\"";
+
+        let h_absent = HeaderMap::new();
+        assert!(matches_if_range(&h_absent, etag));
+
+        let mut h = HeaderMap::new();
+        h.insert(header::IF_RANGE, HeaderValue::from_static(r#" "abc123def456" "#));
+        assert!(matches_if_range(&h, etag));
+
+        h.insert(header::IF_RANGE, HeaderValue::from_static(r#""other""#));
+        assert!(!matches_if_range(&h, etag));
+
+        h.insert(
+            header::IF_RANGE,
+            HeaderValue::from_static(r#"W/"abc123def456""#),
+        );
+        assert!(!matches_if_range(&h, etag));
+
+        h.insert(
+            header::IF_RANGE,
+            HeaderValue::from_static(r#"w/"abc123def456""#),
+        );
+        assert!(!matches_if_range(&h, etag));
+
+        h.insert(
+            header::IF_RANGE,
+            HeaderValue::from_static("Wed, 21 Oct 2015 07:28:00 GMT"),
+        );
+        assert!(!matches_if_range(&h, etag));
+
+        h.insert(header::IF_RANGE, HeaderValue::from_static("*"));
+        assert!(!matches_if_range(&h, etag));
+
+        h.insert(header::IF_RANGE, HeaderValue::from_static("abc123def456"));
+        assert!(!matches_if_range(&h, etag));
+
+        // Weak resource ETag must never match strong comparison.
+        h.insert(header::IF_RANGE, HeaderValue::from_static(r#""abc123def456""#));
+        assert!(!matches_if_range(&h, r#"W/"abc123def456""#));
+
+        // Multiple If-Range headers are invalid per RFC 9110.
+        h.append(header::IF_RANGE, HeaderValue::from_static(r#""abc123def456""#));
+        assert!(!matches_if_range(&h, etag));
+
+        // Non-UTF-8 header value fails closed.
+        let mut h_bin = HeaderMap::new();
+        h_bin.insert(
+            header::IF_RANGE,
+            HeaderValue::from_bytes(b"\xff\xfe").unwrap(),
+        );
+        assert!(!matches_if_range(&h_bin, etag));
+    }
+
+    #[tokio::test]
+    async fn concurrent_ram_cache_cold_misses_coalesce_to_single_fetch() {
+        let payload = Bytes::from(vec![0x5a_u8; 4096]);
+        let backend = Arc::new(CountingBackend::new(
+            payload.clone(),
+            512,
+            Duration::from_millis(30),
+        ));
+        let cache = test_media_cache();
+        let barrier = Arc::new(tokio::sync::Barrier::new(16));
+
+        let mut handles = Vec::with_capacity(16);
+        for _ in 0..16 {
+            let cache = cache.clone();
+            let backend = backend.clone();
+            let barrier = barrier.clone();
+            handles.push(tokio::spawn(async move {
+                barrier.wait().await;
+                load_or_populate_ram_cache(&cache, backend.as_ref(), 1, "cold/key.png", Some(4096))
+                    .await
+            }));
+        }
+
+        for h in handles {
+            let res = h.await.expect("task join").expect("cache load");
+            assert_eq!(res.as_ref(), Some(&payload));
+        }
+
+        assert_eq!(backend.calls(), 1);
+        let key = CacheBundle::media_bytes_key(1, "cold/key.png");
+        assert_eq!(cache.get(&key).await.as_ref(), Some(&payload));
+    }
+
+    #[tokio::test]
+    async fn ram_cache_does_not_cache_errors_and_preserves_concurrent_failures() {
+        let payload = Bytes::from_static(b"recovered-payload");
+        let backend = Arc::new(CountingBackend::new(
+            payload.clone(),
+            64,
+            Duration::from_millis(20),
+        ));
+        backend.fail_next.store(true, Ordering::SeqCst);
+        let cache = test_media_cache();
+        let barrier = Arc::new(tokio::sync::Barrier::new(4));
+
+        let mut handles = Vec::with_capacity(4);
+        for _ in 0..4 {
+            let cache = cache.clone();
+            let backend = backend.clone();
+            let barrier = barrier.clone();
+            handles.push(tokio::spawn(async move {
+                barrier.wait().await;
+                load_or_populate_ram_cache(&cache, backend.as_ref(), 1, "err/key.png", None).await
+            }));
+        }
+
+        for h in handles {
+            let err = h.await.expect("task join").expect_err("expected error");
+            assert!(matches!(err, CoreError::Storage(_)), "unexpected error: {err:?}");
+        }
+        assert_eq!(backend.calls(), 1);
+        let key = CacheBundle::media_bytes_key(1, "err/key.png");
+        assert!(cache.get(&key).await.is_none());
+
+        // Next attempt re-fetches and populates the cache.
+        let recovered = load_or_populate_ram_cache(&cache, backend.as_ref(), 1, "err/key.png", None)
+            .await
+            .expect("retry ok");
+        assert_eq!(recovered.as_ref(), Some(&payload));
+        assert_eq!(backend.calls(), 2);
+        assert_eq!(cache.get(&key).await.as_ref(), Some(&payload));
+    }
+
+    #[tokio::test]
+    async fn ram_cache_enforces_exact_max_bytes_and_bypasses_oversized_payload() {
+        let exact = Bytes::from(vec![0x11_u8; MEDIA_RAM_CACHE_MAX_BYTES as usize]);
+        let exact_backend = CountingBackend::new(exact.clone(), 64 * 1024, Duration::ZERO);
+        let cache = test_media_cache();
+
+        let first = load_or_populate_ram_cache(
+            &cache,
+            &exact_backend,
+            1,
+            "size/exact.png",
+            Some(MEDIA_RAM_CACHE_MAX_BYTES),
+        )
+        .await
+        .expect("exact ok");
+        assert_eq!(first.as_ref(), Some(&exact));
+        let second = load_or_populate_ram_cache(
+            &cache,
+            &exact_backend,
+            1,
+            "size/exact.png",
+            Some(MEDIA_RAM_CACHE_MAX_BYTES),
+        )
+        .await
+        .expect("exact cached ok");
+        assert_eq!(second.as_ref(), Some(&exact));
+        assert_eq!(exact_backend.calls(), 1);
+
+        let oversized = Bytes::from(vec![0x22_u8; MEDIA_RAM_CACHE_MAX_BYTES as usize + 1]);
+        let over_backend = CountingBackend::new(oversized, 64 * 1024, Duration::ZERO);
+        let over_first = load_or_populate_ram_cache(
+            &cache,
+            &over_backend,
+            1,
+            "size/over.png",
+            Some(MEDIA_RAM_CACHE_MAX_BYTES),
+        )
+        .await
+        .expect("oversized bypasses cleanly");
+        assert!(over_first.is_none());
+        let over_key = CacheBundle::media_bytes_key(1, "size/over.png");
+        assert!(cache.get(&over_key).await.is_none());
+
+        let over_second = load_or_populate_ram_cache(
+            &cache,
+            &over_backend,
+            1,
+            "size/over.png",
+            Some(MEDIA_RAM_CACHE_MAX_BYTES),
+        )
+        .await
+        .expect("oversized second bypasses cleanly");
+        assert!(over_second.is_none());
+        assert_eq!(over_backend.calls(), 2);
     }
 }
