@@ -216,28 +216,27 @@ pub async fn handle_generate_variants(state: &AppState, object_id: i64) -> Resul
         }
     }
     if let Some(err) = upload_err {
-        for (key, _) in &prepared {
-            let _ = backend.delete(key).await;
-        }
+        cleanup_uploaded_keys(&*backend, &prepared).await;
         return Err(err);
     }
 
     // Guard against race where object was marked deleting while resizing/uploading ran.
-    let still_active = state
-        .repos
-        .storage_objects
-        .find_by_id(object_id)
-        .await?
-        .is_some_and(|fresh| fresh.state == StorageObjectState::Active);
-    if !still_active {
-        for (key, _) in &prepared {
-            let _ = backend.delete(key).await;
+    let still_active = match state.repos.storage_objects.find_by_id(object_id).await {
+        Ok(obj_opt) => obj_opt.is_some_and(|fresh| fresh.state == StorageObjectState::Active),
+        Err(err) => {
+            cleanup_uploaded_keys(&*backend, &prepared).await;
+            return Err(err);
         }
+    };
+    if !still_active {
+        cleanup_uploaded_keys(&*backend, &prepared).await;
         return Ok(());
     }
 
-    for (idx, (variant_object_key, generated)) in prepared.iter().enumerate() {
-        let new_var = NewImageVariant {
+    let now_ms = now_utc_ms();
+    let batch_inputs: Vec<NewImageVariant> = prepared
+        .iter()
+        .map(|(variant_object_key, generated)| NewImageVariant {
             object_id,
             variant_key: generated.variant_key,
             object_key: variant_object_key.clone(),
@@ -245,26 +244,57 @@ pub async fn handle_generate_variants(state: &AppState, object_id: i64) -> Resul
             width: generated.width as i32,
             height: generated.height as i32,
             size_bytes: generated.bytes.len() as i64,
-            now_ms: now_utc_ms(),
-        };
-        match state.repos.image_variants.upsert(new_var).await {
-            Ok(persisted) => {
-                state
-                    .caches
-                    .variant_meta
-                    .insert((object_id, generated.variant_key), persisted)
-                    .await;
-            }
-            Err(err) => {
-                for (cleanup_key, _) in &prepared[idx..] {
-                    let _ = backend.delete(cleanup_key).await;
-                }
-                return Err(err);
-            }
+            now_ms,
+        })
+        .collect();
+
+    let (persisted, replaced_keys) = match state
+        .repos
+        .image_variants
+        .upsert_batch_returning_replaced(batch_inputs)
+        .await
+    {
+        Ok(result) => result,
+        Err(err) => {
+            cleanup_uploaded_keys(&*backend, &prepared).await;
+            return Err(err);
+        }
+    };
+
+    for variant in persisted {
+        state
+            .caches
+            .variant_meta
+            .insert((object_id, variant.variant_key), variant)
+            .await;
+    }
+    for old_key in replaced_keys {
+        state
+            .caches
+            .invalidate_media_bytes(obj.strategy_id, &old_key)
+            .await;
+        if let Err(err) = backend.delete(&old_key).await {
+            tracing::warn!(
+                object_id,
+                object_key = %old_key,
+                error = %err,
+                "failed deleting superseded variant object"
+            );
         }
     }
 
     Ok(())
+}
+
+async fn cleanup_uploaded_keys(
+    backend: &dyn xlmage_core::StorageBackend,
+    prepared: &[(String, xlmage_core::GeneratedVariant)],
+) {
+    for (key, _) in prepared {
+        if let Err(err) = backend.delete(key).await {
+            tracing::warn!(object_key = %key, error = %err, "failed cleaning up orphan variant object");
+        }
+    }
 }
 
 /// Processes `delete_object`: idempotently deletes variants then original, invalidates caches,

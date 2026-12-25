@@ -1,5 +1,7 @@
 //! SQLite repositories for `storage_strategies`, `storage_objects`, and `image_variants`.
 
+use std::collections::{HashMap, HashSet};
+
 use async_trait::async_trait;
 use sqlx::sqlite::SqliteRow;
 use sqlx::{Row, SqlitePool};
@@ -480,6 +482,85 @@ impl ImageVariantRepo for SqliteImageVariantRepo {
         .await
         .map_err(map_sqlx_error)?;
         map_variant_row(&row)
+    }
+
+    async fn upsert_batch_returning_replaced(
+        &self,
+        mut inputs: Vec<NewImageVariant>,
+    ) -> Result<(Vec<ImageVariant>, Vec<String>), CoreError> {
+        if inputs.is_empty() {
+            return Ok((Vec::new(), Vec::new()));
+        }
+        // Keep deterministic ordering across backends.
+        inputs.sort_by_key(|v| (v.object_id, v.variant_key.as_str()));
+
+        let mut tx = begin_immediate(&self.write_pool).await?;
+        let mut persisted = Vec::with_capacity(inputs.len());
+        let mut candidates = Vec::new();
+        let mut seen_replaced = HashSet::new();
+
+        for input in inputs {
+            let existing_key: Option<String> = sqlx::query_scalar(
+                "SELECT object_key FROM image_variants
+                WHERE object_id = ? AND variant_key = ?",
+            )
+            .bind(input.object_id)
+            .bind(input.variant_key.as_str())
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(map_sqlx_error)?;
+
+            let row = sqlx::query(concat!(
+                "INSERT INTO image_variants (
+                    object_id, variant_key, object_key, mime, width, height, size_bytes, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT (object_id, variant_key) DO UPDATE SET
+                    object_key = EXCLUDED.object_key,
+                    mime = EXCLUDED.mime,
+                    width = EXCLUDED.width,
+                    height = EXCLUDED.height,
+                    size_bytes = EXCLUDED.size_bytes,
+                    created_at = EXCLUDED.created_at
+                RETURNING ",
+                variant_cols!()
+            ))
+            .bind(input.object_id)
+            .bind(input.variant_key.as_str())
+            .bind(&input.object_key)
+            .bind(&input.mime)
+            .bind(input.width)
+            .bind(input.height)
+            .bind(input.size_bytes)
+            .bind(input.now_ms)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(map_sqlx_error)?;
+
+            let variant = map_variant_row(&row)?;
+            if let Some(old_key) = existing_key
+                && old_key != variant.object_key
+                && seen_replaced.insert(old_key.clone())
+            {
+                candidates.push(old_key);
+            }
+            persisted.push(variant);
+        }
+
+        tx.commit().await.map_err(map_sqlx_error)?;
+
+        let mut final_by_slot: HashMap<(i64, VariantKey), &str> = HashMap::new();
+        for variant in &persisted {
+            final_by_slot.insert(
+                (variant.object_id, variant.variant_key),
+                variant.object_key.as_str(),
+            );
+        }
+        let active_keys: HashSet<&str> = final_by_slot.into_values().collect();
+        let replaced = candidates
+            .into_iter()
+            .filter(|key| !active_keys.contains(key.as_str()))
+            .collect();
+        Ok((persisted, replaced))
     }
 
     async fn find_by_object_and_key(

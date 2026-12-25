@@ -1,5 +1,7 @@
 //! PostgreSQL repositories for `storage_strategies`, `storage_objects`, and `image_variants`.
 
+use std::collections::{HashMap, HashSet};
+
 use async_trait::async_trait;
 use sqlx::postgres::PgRow;
 use sqlx::{PgPool, Row};
@@ -478,6 +480,49 @@ impl ImageVariantRepo for PgImageVariantRepo {
         map_variant_row(&row)
     }
 
+    async fn upsert_batch_returning_replaced(
+        &self,
+        mut inputs: Vec<NewImageVariant>,
+    ) -> Result<(Vec<ImageVariant>, Vec<String>), CoreError> {
+        if inputs.is_empty() {
+            return Ok((Vec::new(), Vec::new()));
+        }
+        // Acquire locks in deterministic (object_id, variant_key) order to avoid deadlocks.
+        inputs.sort_by_key(|v| (v.object_id, v.variant_key.as_str()));
+
+        let mut tx = self.pool.begin().await.map_err(map_sqlx_error)?;
+        let mut persisted = Vec::with_capacity(inputs.len());
+        let mut candidates = Vec::new();
+        let mut seen_replaced = HashSet::new();
+
+        for input in inputs {
+            let (variant, existing_key) = upsert_single_in_pg_tx(&mut tx, &input).await?;
+            if let Some(old_key) = existing_key
+                && old_key != variant.object_key
+                && seen_replaced.insert(old_key.clone())
+            {
+                candidates.push(old_key);
+            }
+            persisted.push(variant);
+        }
+
+        tx.commit().await.map_err(map_sqlx_error)?;
+
+        let mut final_by_slot: HashMap<(i64, VariantKey), &str> = HashMap::new();
+        for variant in &persisted {
+            final_by_slot.insert(
+                (variant.object_id, variant.variant_key),
+                variant.object_key.as_str(),
+            );
+        }
+        let active_keys: HashSet<&str> = final_by_slot.into_values().collect();
+        let replaced = candidates
+            .into_iter()
+            .filter(|key| !active_keys.contains(key.as_str()))
+            .collect();
+        Ok((persisted, replaced))
+    }
+
     async fn find_by_object_and_key(
         &self,
         object_id: i64,
@@ -520,4 +565,79 @@ impl ImageVariantRepo for PgImageVariantRepo {
             .map_err(map_sqlx_error)?;
         Ok(res.rows_affected())
     }
+}
+
+/// Inserts a variant row or locks and updates the existing row, returning the true pre-update
+/// `object_key` even when two transactions race on an initial INSERT under `READ COMMITTED`.
+async fn upsert_single_in_pg_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    input: &NewImageVariant,
+) -> Result<(ImageVariant, Option<String>), CoreError> {
+    for _ in 0..3 {
+        let inserted = sqlx::query(concat!(
+            "INSERT INTO image_variants (
+                object_id, variant_key, object_key, mime, width, height, size_bytes, created_at
+            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+            ON CONFLICT (object_id, variant_key) DO NOTHING
+            RETURNING ",
+            variant_cols!()
+        ))
+        .bind(input.object_id)
+        .bind(input.variant_key.as_str())
+        .bind(&input.object_key)
+        .bind(&input.mime)
+        .bind(input.width)
+        .bind(input.height)
+        .bind(input.size_bytes)
+        .bind(input.now_ms)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(map_sqlx_error)?;
+
+        if let Some(row) = inserted {
+            return Ok((map_variant_row(&row)?, None));
+        }
+
+        let existing_key: Option<String> = sqlx::query_scalar(
+            "SELECT object_key FROM image_variants
+            WHERE object_id = $1 AND variant_key = $2
+            FOR UPDATE",
+        )
+        .bind(input.object_id)
+        .bind(input.variant_key.as_str())
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(map_sqlx_error)?;
+
+        if let Some(old_key) = existing_key {
+            let row = sqlx::query(concat!(
+                "UPDATE image_variants SET
+                    object_key = $3,
+                    mime = $4,
+                    width = $5,
+                    height = $6,
+                    size_bytes = $7,
+                    created_at = $8
+                WHERE object_id = $1 AND variant_key = $2
+                RETURNING ",
+                variant_cols!()
+            ))
+            .bind(input.object_id)
+            .bind(input.variant_key.as_str())
+            .bind(&input.object_key)
+            .bind(&input.mime)
+            .bind(input.width)
+            .bind(input.height)
+            .bind(input.size_bytes)
+            .bind(input.now_ms)
+            .fetch_one(&mut **tx)
+            .await
+            .map_err(map_sqlx_error)?;
+            return Ok((map_variant_row(&row)?, Some(old_key)));
+        }
+    }
+
+    Err(CoreError::Conflict(
+        "concurrent image variant modification".to_string(),
+    ))
 }

@@ -172,6 +172,15 @@ pub trait StorageObjectRepo: Send + Sync {
 #[async_trait]
 pub trait ImageVariantRepo: Send + Sync {
     async fn upsert(&self, input: NewImageVariant) -> Result<ImageVariant, CoreError>;
+    /// Atomically upserts all generated variants in a single database transaction.
+    ///
+    /// Returns `(persisted_variants, replaced_object_keys)`, where `replaced_object_keys`
+    /// contains any previously persisted `object_key`s overwritten by a different key
+    /// (deduplicated, excluding keys still active in the resulting batch).
+    async fn upsert_batch_returning_replaced(
+        &self,
+        inputs: Vec<NewImageVariant>,
+    ) -> Result<(Vec<ImageVariant>, Vec<String>), CoreError>;
     async fn find_by_object_and_key(
         &self,
         object_id: i64,

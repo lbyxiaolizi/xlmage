@@ -7,8 +7,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use xlmage_core::config::DatabaseConfig;
+use xlmage_core::model::{NewImageVariant, NewStorageObject, NewStorageStrategy};
 use xlmage_core::repo::Database;
 use xlmage_db::{connect_from_config, connect_postgres};
+use xlmage_shared::{KeyTemplate, StorageDriver, VariantKey};
 
 struct EphemeralPgContainer {
     name: String,
@@ -115,10 +117,163 @@ async fn postgres_full_contract_suite() {
     handle.health_check().await.expect("health_check");
 
     let db: Arc<dyn Database> = Arc::new(handle.clone());
-    common::run_full_contract_suite(db).await;
+    common::run_full_contract_suite(db.clone()).await;
 
     let repos = handle.repositories();
     assert!(repos.role_groups.find_guest().await.unwrap().is_some());
+
+    // Verify atomic batch variant upsert returning replaced keys and FK rollback.
+    let now = 1_797_600_000_000_i64;
+    let strat = db
+        .storage_strategies()
+        .create(NewStorageStrategy {
+            name: "pg-batch-local".to_string(),
+            driver: StorageDriver::Local,
+            config_enc: vec![1; 16],
+            key_version: 1,
+            public_url_base: None,
+            url_query_suffix: None,
+            key_template: KeyTemplate::default(),
+            is_enabled: true,
+            is_default: false,
+            now_ms: now,
+        })
+        .await
+        .expect("strategy");
+    let obj = db
+        .storage_objects()
+        .create(NewStorageObject {
+            owner_id: None,
+            strategy_id: strat.id,
+            object_key: "orig/pg-batch.png".to_string(),
+            blake3: "c".repeat(64),
+            sha256: "d".repeat(64),
+            size_bytes: 100,
+            mime: "image/png".to_string(),
+            width: Some(100),
+            height: Some(100),
+            is_animated: false,
+            now_ms: now,
+        })
+        .await
+        .expect("object");
+    let (_, r1) = db
+        .image_variants()
+        .upsert_batch_returning_replaced(vec![
+            NewImageVariant {
+                object_id: obj.id,
+                variant_key: VariantKey::Thumb,
+                object_key: "v/pg-thumb-1.webp".to_string(),
+                mime: "image/webp".to_string(),
+                width: 40,
+                height: 40,
+                size_bytes: 10,
+                now_ms: now,
+            },
+            NewImageVariant {
+                object_id: obj.id,
+                variant_key: VariantKey::Medium,
+                object_key: "v/pg-medium-1.webp".to_string(),
+                mime: "image/webp".to_string(),
+                width: 80,
+                height: 80,
+                size_bytes: 20,
+                now_ms: now,
+            },
+        ])
+        .await
+        .expect("pg initial batch");
+    assert!(r1.is_empty());
+    let (_, r2) = db
+        .image_variants()
+        .upsert_batch_returning_replaced(vec![
+            NewImageVariant {
+                object_id: obj.id,
+                variant_key: VariantKey::Thumb,
+                object_key: "v/pg-thumb-2.webp".to_string(),
+                mime: "image/webp".to_string(),
+                width: 40,
+                height: 40,
+                size_bytes: 11,
+                now_ms: now + 1,
+            },
+            NewImageVariant {
+                object_id: obj.id,
+                variant_key: VariantKey::Medium,
+                object_key: "v/pg-medium-1.webp".to_string(),
+                mime: "image/webp".to_string(),
+                width: 80,
+                height: 80,
+                size_bytes: 21,
+                now_ms: now + 1,
+            },
+        ])
+        .await
+        .expect("pg overwrite batch");
+    assert_eq!(r2, vec!["v/pg-thumb-1.webp".to_string()]);
+    assert!(
+        db.image_variants()
+            .upsert_batch_returning_replaced(vec![
+                NewImageVariant {
+                    object_id: obj.id,
+                    variant_key: VariantKey::Thumb,
+                    object_key: "v/pg-thumb-rollback.webp".to_string(),
+                    mime: "image/webp".to_string(),
+                    width: 40,
+                    height: 40,
+                    size_bytes: 12,
+                    now_ms: now + 2,
+                },
+                NewImageVariant {
+                    object_id: 999_999,
+                    variant_key: VariantKey::Medium,
+                    object_key: "v/pg-bad.webp".to_string(),
+                    mime: "image/webp".to_string(),
+                    width: 80,
+                    height: 80,
+                    size_bytes: 22,
+                    now_ms: now + 2,
+                },
+            ])
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        db.image_variants()
+            .find_by_object_and_key(obj.id, VariantKey::Thumb)
+            .await
+            .unwrap()
+            .unwrap()
+            .object_key,
+        "v/pg-thumb-2.webp"
+    );
+    let (_, r3) = db
+        .image_variants()
+        .upsert_batch_returning_replaced(vec![
+            NewImageVariant {
+                object_id: obj.id,
+                variant_key: VariantKey::Thumb,
+                object_key: "v/pg-medium-1.webp".to_string(),
+                mime: "image/webp".to_string(),
+                width: 40,
+                height: 40,
+                size_bytes: 13,
+                now_ms: now + 3,
+            },
+            NewImageVariant {
+                object_id: obj.id,
+                variant_key: VariantKey::Medium,
+                object_key: "v/pg-thumb-2.webp".to_string(),
+                mime: "image/webp".to_string(),
+                width: 80,
+                height: 80,
+                size_bytes: 23,
+                now_ms: now + 3,
+            },
+        ])
+        .await
+        .expect("pg swap batch");
+    assert!(r3.is_empty());
 
     handle.close().await;
 }

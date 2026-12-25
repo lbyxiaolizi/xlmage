@@ -7,8 +7,10 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use xlmage_core::config::DatabaseConfig;
+use xlmage_core::model::{NewImageVariant, NewStorageObject, NewStorageStrategy};
 use xlmage_core::repo::Database;
 use xlmage_db::{DatabaseHandle, connect_from_config};
+use xlmage_shared::{KeyTemplate, StorageDriver, VariantKey};
 
 struct TempSqliteFile {
     path: PathBuf,
@@ -129,4 +131,186 @@ async fn connect_from_config_rejects_unknown_scheme() {
         Err(e) => e,
     };
     assert!(matches!(err, xlmage_core::CoreError::Config(_)));
+}
+
+#[tokio::test]
+async fn sqlite_variant_upsert_batch_returning_replaced_is_atomic() {
+    let temp = TempSqliteFile::new("variant_batch");
+    let cfg = DatabaseConfig {
+        url: temp.url(),
+        max_connections: 4,
+    };
+    let handle = connect_from_config(&cfg).await.expect("connect sqlite");
+    handle.migrate().await.expect("migrate");
+    let db: Arc<dyn Database> = Arc::new(handle.clone());
+    let now = 1_797_600_000_000_i64;
+
+    let strat = db
+        .storage_strategies()
+        .create(NewStorageStrategy {
+            name: "batch-local".to_string(),
+            driver: StorageDriver::Local,
+            config_enc: vec![1; 16],
+            key_version: 1,
+            public_url_base: None,
+            url_query_suffix: None,
+            key_template: KeyTemplate::default(),
+            is_enabled: true,
+            is_default: true,
+            now_ms: now,
+        })
+        .await
+        .expect("strategy");
+    let obj = db
+        .storage_objects()
+        .create(NewStorageObject {
+            owner_id: None,
+            strategy_id: strat.id,
+            object_key: "orig/a.png".to_string(),
+            blake3: "b".repeat(64),
+            sha256: "s".repeat(64),
+            size_bytes: 100,
+            mime: "image/png".to_string(),
+            width: Some(100),
+            height: Some(100),
+            is_animated: false,
+            now_ms: now,
+        })
+        .await
+        .expect("object");
+
+    // Empty batch is a no-op.
+    let (empty_p, empty_r) = db
+        .image_variants()
+        .upsert_batch_returning_replaced(Vec::new())
+        .await
+        .expect("empty batch");
+    assert!(empty_p.is_empty());
+    assert!(empty_r.is_empty());
+
+    // Initial insert returns no replaced keys.
+    let (p1, r1) = db
+        .image_variants()
+        .upsert_batch_returning_replaced(vec![
+            NewImageVariant {
+                object_id: obj.id,
+                variant_key: VariantKey::Thumb,
+                object_key: "v/thumb-1.webp".to_string(),
+                mime: "image/webp".to_string(),
+                width: 40,
+                height: 40,
+                size_bytes: 10,
+                now_ms: now,
+            },
+            NewImageVariant {
+                object_id: obj.id,
+                variant_key: VariantKey::Medium,
+                object_key: "v/medium-1.webp".to_string(),
+                mime: "image/webp".to_string(),
+                width: 80,
+                height: 80,
+                size_bytes: 20,
+                now_ms: now,
+            },
+        ])
+        .await
+        .expect("initial batch");
+    assert_eq!(p1.len(), 2);
+    assert!(r1.is_empty());
+
+    // Overwrite thumb with new key and medium with same key -> only old thumb returned.
+    let (p2, r2) = db
+        .image_variants()
+        .upsert_batch_returning_replaced(vec![
+            NewImageVariant {
+                object_id: obj.id,
+                variant_key: VariantKey::Thumb,
+                object_key: "v/thumb-2.webp".to_string(),
+                mime: "image/webp".to_string(),
+                width: 40,
+                height: 40,
+                size_bytes: 11,
+                now_ms: now + 1,
+            },
+            NewImageVariant {
+                object_id: obj.id,
+                variant_key: VariantKey::Medium,
+                object_key: "v/medium-1.webp".to_string(),
+                mime: "image/webp".to_string(),
+                width: 80,
+                height: 80,
+                size_bytes: 21,
+                now_ms: now + 1,
+            },
+        ])
+        .await
+        .expect("overwrite batch");
+    assert_eq!(p2.len(), 2);
+    assert_eq!(r2, vec!["v/thumb-1.webp".to_string()]);
+
+    // Atomicity: FK failure on second entry rolls back first update.
+    let err = db
+        .image_variants()
+        .upsert_batch_returning_replaced(vec![
+            NewImageVariant {
+                object_id: obj.id,
+                variant_key: VariantKey::Thumb,
+                object_key: "v/thumb-rolled-back.webp".to_string(),
+                mime: "image/webp".to_string(),
+                width: 40,
+                height: 40,
+                size_bytes: 12,
+                now_ms: now + 2,
+            },
+            NewImageVariant {
+                object_id: 999_999,
+                variant_key: VariantKey::Medium,
+                object_key: "v/bad.webp".to_string(),
+                mime: "image/webp".to_string(),
+                width: 80,
+                height: 80,
+                size_bytes: 22,
+                now_ms: now + 2,
+            },
+        ])
+        .await;
+    assert!(err.is_err(), "expected FK error on invalid object_id");
+    let thumb = db
+        .image_variants()
+        .find_by_object_and_key(obj.id, VariantKey::Thumb)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(thumb.object_key, "v/thumb-2.webp");
+
+    // Swapping keys across rows excludes both keys because both remain active.
+    let (_, r3) = db
+        .image_variants()
+        .upsert_batch_returning_replaced(vec![
+            NewImageVariant {
+                object_id: obj.id,
+                variant_key: VariantKey::Thumb,
+                object_key: "v/medium-1.webp".to_string(),
+                mime: "image/webp".to_string(),
+                width: 40,
+                height: 40,
+                size_bytes: 13,
+                now_ms: now + 3,
+            },
+            NewImageVariant {
+                object_id: obj.id,
+                variant_key: VariantKey::Medium,
+                object_key: "v/thumb-2.webp".to_string(),
+                mime: "image/webp".to_string(),
+                width: 80,
+                height: 80,
+                size_bytes: 23,
+                now_ms: now + 3,
+            },
+        ])
+        .await
+        .expect("swap batch");
+    assert!(r3.is_empty());
+
+    handle.close().await;
 }
