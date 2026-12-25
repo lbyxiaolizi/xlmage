@@ -7,7 +7,7 @@
 - **首次自托管与上线部署**：[部署与运维指南](deployment.md) → [配置参考](configuration.md) → [安全模型与加固](security.md)
 - **接口对接与脚本自动化**：[API、网关与 CLI 参考](api.md) → [配置参考（角色组策略）](configuration.md#运行时动态策略数据库)
 - **安全评审与故障排查**：[安全模型与加固](security.md) → [部署与运维指南（故障排查）](deployment.md#常见故障排查)
-- **源码构建与二次开发**：[开发与架构指南](development.md) → [基准测试记录](benchmarks.md) → [原始系统设计文档](design.md)
+- **源码构建与二次开发**：[开发与架构指南](development.md) → [基准测试记录](benchmarks.md)
 
 ## 文档索引
 
@@ -19,4 +19,3 @@
 | [security.md](security.md) | 默认安全基线、加密与令牌模型、上传/SVG/媒体处理防线、隐私防枚举与秒传跨租户隔离、HTTP/代理/CSRF/限流机制 |
 | [development.md](development.md) | Workspace 与 crate 边界、`gateway/` 与 `upload/` 模块结构、双数据库迁移、缓存与 Worker 设计、源码构建、测试矩阵、CI 与压测复现 |
 | [benchmarks.md](benchmarks.md) | 可复现基准测试说明、不同 Release 编译配置对比与实测数据 |
-| [design.md](design.md) | 项目立项阶段的系统设计文档（保留作为架构背景参考；最新接口、配置与行为请以上述专项文档和源码为准） |

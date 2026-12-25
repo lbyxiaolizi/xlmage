@@ -1,4 +1,4 @@
-# xlmage Caddy 反向代理配置示例（对应 docs/design.md 第 2.2 / 10.4 节）
+# xlmage Caddy 反向代理配置示例（详见 docs/deployment.md）
 #
 # 注意事项：
 #   1. 务必将 Caddy 所在 IP / Docker 网段加入 xlmage 的 `server.trusted_proxies` CIDR 白名单。

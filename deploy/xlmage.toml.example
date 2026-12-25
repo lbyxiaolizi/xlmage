@@ -1,4 +1,4 @@
-# xlmage 参考配置文件（对应 docs/design.md 第 10.1 节）
+# xlmage 参考配置文件（详见 docs/configuration.md）
 #
 # 使用方式：
 #   1. 复制为 xlmage.toml 并按需修改（生产环境务必设置真实的 public_base_url）。
