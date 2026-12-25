@@ -1,4 +1,4 @@
-# MSRV: check workspace Cargo.toml rust-version after crates.io resolution
+# Pinned Rust toolchain (must satisfy Cargo.toml rust-version = "1.95")
 [toolchain]
-channel = "stable"
+channel = "1.100.1"
 components = ["rustfmt", "clippy"]

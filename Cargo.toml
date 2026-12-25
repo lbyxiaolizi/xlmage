@@ -113,21 +113,10 @@ codegen-units = 1
 strip = "symbols"
 panic = "abort"
 
-# Keep throughput-sensitive image processing, server, hashing, and DB crates optimized for speed,
-# while preserving `opt-level = "z"` for wasm32 crates.
+# Scope opt-level = 3 strictly to CPU-bound media, compression, hashing, and crypto crates.
+# I/O and glue crates (xlmage-server, xlmage-core, xlmage-db, xlmage-storage, hyper, sqlx-sqlite)
+# stay at workspace `opt-level = "z"` to keep binary size small without hurting hot paths.
 [profile.release.package.xlmage-media]
-opt-level = 3
-
-[profile.release.package.xlmage-server]
-opt-level = 3
-
-[profile.release.package.xlmage-core]
-opt-level = 3
-
-[profile.release.package.xlmage-db]
-opt-level = 3
-
-[profile.release.package.xlmage-storage]
 opt-level = 3
 
 [profile.release.package.image]
@@ -137,15 +126,6 @@ opt-level = 3
 opt-level = 3
 
 [profile.release.package.zenwebp]
-opt-level = 3
-
-[profile.release.package.blake3]
-opt-level = 3
-
-[profile.release.package."sha2@0.11.3"]
-opt-level = 3
-
-[profile.release.package.argon2]
 opt-level = 3
 
 [profile.release.package.zune-jpeg]
@@ -160,8 +140,29 @@ opt-level = 3
 [profile.release.package.flate2]
 opt-level = 3
 
-[profile.release.package.hyper]
+[profile.release.package.miniz_oxide]
 opt-level = 3
 
-[profile.release.package.sqlx-sqlite]
+[profile.release.package.zlib-rs]
+opt-level = 3
+
+[profile.release.package.crc32fast]
+opt-level = 3
+
+[profile.release.package.blake3]
+opt-level = 3
+
+[profile.release.package."sha2@0.11.3"]
+opt-level = 3
+
+[profile.release.package.argon2]
+opt-level = 3
+
+[profile.release.package.chacha20poly1305]
+opt-level = 3
+
+[profile.release.package.chacha20]
+opt-level = 3
+
+[profile.release.package.poly1305]
 opt-level = 3
