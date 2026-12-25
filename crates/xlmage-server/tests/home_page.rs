@@ -1221,3 +1221,67 @@ async fn public_exports_return_placeholder_without_auth() {
         .unwrap();
     assert_eq!(unknown.status(), StatusCode::NOT_FOUND);
 }
+
+#[tokio::test]
+async fn static_assets_serve_precompressed_gzip_and_reject_direct_gz_paths() {
+    let srv = TestServer::start("static-gzip").await;
+    let html = srv
+        .client
+        .get(format!("{}/", srv.base_url))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+
+    let wasm_end = html
+        .find("_bg.wasm")
+        .map(|i| i + "_bg.wasm".len())
+        .expect("wasm asset suffix in index.html");
+    let wasm_rel_start = html[..wasm_end]
+        .rfind("/xlmage-web-")
+        .expect("wasm asset prefix in index.html");
+    let wasm_start = &html[wasm_rel_start..wasm_end];
+
+    // Precompressed gzip response with separate -gz ETag and 304 support
+    let gz_resp = srv
+        .client
+        .get(format!("{}{wasm_start}", srv.base_url))
+        .header(header::ACCEPT_ENCODING, "gzip")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(gz_resp.status(), StatusCode::OK);
+    assert_eq!(gz_resp.headers().get(header::CONTENT_ENCODING).unwrap(), "gzip");
+    assert_eq!(gz_resp.headers().get(header::VARY).unwrap(), "Accept-Encoding");
+    let gz_etag = gz_resp
+        .headers()
+        .get(header::ETAG)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert!(gz_etag.ends_with("-gz\""));
+    let gz_bytes = gz_resp.bytes().await.unwrap();
+    assert!(gz_bytes.starts_with(&[0x1f, 0x8b]));
+
+    let gz_304 = srv
+        .client
+        .get(format!("{}{wasm_start}", srv.base_url))
+        .header(header::ACCEPT_ENCODING, "gzip")
+        .header(header::IF_NONE_MATCH, &gz_etag)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(gz_304.status(), StatusCode::NOT_MODIFIED);
+
+    // Direct request to .gz sidecar file MUST return 404 Not Found.
+    let direct_gz = srv
+        .client
+        .get(format!("{}{wasm_start}.gz", srv.base_url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(direct_gz.status(), StatusCode::NOT_FOUND);
+}

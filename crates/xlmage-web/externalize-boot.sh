@@ -185,3 +185,27 @@ if snippet_versions:
     html_path.write_text(html, encoding="utf-8")
 PY
 fi
+
+# Generate deterministic gzip-9 sidecars for static web/wasm assets so the
+# server can serve Content-Encoding: gzip directly with zero runtime deflate CPU.
+if command -v python3 >/dev/null 2>&1; then
+  python3 - "$DIR" <<'PY'
+import gzip, pathlib, sys
+
+root = pathlib.Path(sys.argv[1])
+compressible = {".wasm", ".js", ".mjs", ".css", ".svg", ".json", ".txt"}
+
+for stale_gz in root.rglob("*.gz"):
+    stale_gz.unlink()
+
+for path in sorted(root.rglob("*")):
+    if not path.is_file():
+        continue
+    if path.name == "index.html" or path.suffix.lower() not in compressible:
+        continue
+    raw = path.read_bytes()
+    gz = gzip.compress(raw, compresslevel=9, mtime=0)
+    if len(gz) < len(raw):
+        path.with_name(path.name + ".gz").write_bytes(gz)
+PY
+fi

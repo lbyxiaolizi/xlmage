@@ -15,7 +15,6 @@ use leptos::prelude::*;
 use leptos_meta::{Title, provide_meta_context};
 use leptos_router::components::{Redirect, Route, Router, Routes};
 use leptos_router::path;
-use thaw::ConfigProvider;
 
 use crate::i18n::I18nContextProvider;
 use crate::js::ListenerGuard;
@@ -97,36 +96,34 @@ fn AppInner() -> impl IntoView {
 
     view! {
         <Title text=site_title />
-        <ConfigProvider theme=state.thaw_theme>
-            <Router>
-                <Routes fallback=|| view! { <Redirect path=routes::PUBLIC_HOME options=routes::nav_opts_replace() /> }>
-                    // Public Portal routes
-                    <Route path=path!("/") view=|| view! { <PublicLayout><PublicHomePage /></PublicLayout> } />
-                    <Route path=path!("/explore") view=|| view! { <PublicLayout><ExplorePage /></PublicLayout> } />
-                    <Route path=path!("/history") view=|| view! { <PublicLayout><HistoryPage /></PublicLayout> } />
-                    <Route path=path!("/api-docs") view=|| view! { <PublicLayout><ApiDocsPage /></PublicLayout> } />
-                    <Route path=path!("/login") view=LoginPage />
-                    <Route path=path!("/register") view=RegisterPage />
+        <Router>
+            <Routes fallback=|| view! { <Redirect path=routes::PUBLIC_HOME options=routes::nav_opts_replace() /> }>
+                // Public Portal routes
+                <Route path=path!("/") view=|| view! { <PublicLayout><PublicHomePage /></PublicLayout> } />
+                <Route path=path!("/explore") view=|| view! { <PublicLayout><ExplorePage /></PublicLayout> } />
+                <Route path=path!("/history") view=|| view! { <PublicLayout><HistoryPage /></PublicLayout> } />
+                <Route path=path!("/api-docs") view=|| view! { <PublicLayout><ApiDocsPage /></PublicLayout> } />
+                <Route path=path!("/login") view=LoginPage />
+                <Route path=path!("/register") view=RegisterPage />
 
-                    // Admin Console routes (preserved under /admin/*)
-                    <Route path=path!("/admin/setup") view=SetupPage />
-                    <Route path=path!("/admin/login") view=LoginPage />
-                    <Route path=path!("/admin") view=|| view! { <AppShell><DashboardPage /></AppShell> } />
-                    <Route path=path!("/admin/") view=|| view! { <AppShell><DashboardPage /></AppShell> } />
-                    <Route path=path!("/admin/upload") view=|| view! { <AppShell><UploadPage /></AppShell> } />
-                    <Route path=path!("/admin/images") view=|| view! { <AppShell><ImagesPage /></AppShell> } />
-                    <Route path=path!("/admin/albums") view=|| view! { <AppShell><AlbumsPage /></AppShell> } />
-                    <Route path=path!("/admin/shares") view=|| view! { <AppShell><SharesPage /></AppShell> } />
-                    <Route path=path!("/admin/tokens") view=|| view! { <AppShell><TokensPage /></AppShell> } />
-                    <Route path=path!("/admin/strategies") view=|| view! { <AppShell><AdminStrategiesPage /></AppShell> } />
-                    <Route path=path!("/admin/groups") view=|| view! { <AppShell><AdminGroupsPage /></AppShell> } />
-                    <Route path=path!("/admin/users") view=|| view! { <AppShell><AdminUsersPage /></AppShell> } />
-                    <Route path=path!("/admin/jobs") view=|| view! { <AppShell><AdminJobsPage /></AppShell> } />
-                    <Route path=path!("/admin/audit") view=|| view! { <AppShell><AdminAuditPage /></AppShell> } />
-                    <Route path=path!("/admin/settings") view=|| view! { <AppShell><AdminSettingsPage /></AppShell> } />
-                </Routes>
-            </Router>
-            <ToastStack />
-        </ConfigProvider>
+                // Admin Console routes (preserved under /admin/*)
+                <Route path=path!("/admin/setup") view=SetupPage />
+                <Route path=path!("/admin/login") view=LoginPage />
+                <Route path=path!("/admin") view=|| view! { <AppShell><DashboardPage /></AppShell> } />
+                <Route path=path!("/admin/") view=|| view! { <AppShell><DashboardPage /></AppShell> } />
+                <Route path=path!("/admin/upload") view=|| view! { <AppShell><UploadPage /></AppShell> } />
+                <Route path=path!("/admin/images") view=|| view! { <AppShell><ImagesPage /></AppShell> } />
+                <Route path=path!("/admin/albums") view=|| view! { <AppShell><AlbumsPage /></AppShell> } />
+                <Route path=path!("/admin/shares") view=|| view! { <AppShell><SharesPage /></AppShell> } />
+                <Route path=path!("/admin/tokens") view=|| view! { <AppShell><TokensPage /></AppShell> } />
+                <Route path=path!("/admin/strategies") view=|| view! { <AppShell><AdminStrategiesPage /></AppShell> } />
+                <Route path=path!("/admin/groups") view=|| view! { <AppShell><AdminGroupsPage /></AppShell> } />
+                <Route path=path!("/admin/users") view=|| view! { <AppShell><AdminUsersPage /></AppShell> } />
+                <Route path=path!("/admin/jobs") view=|| view! { <AppShell><AdminJobsPage /></AppShell> } />
+                <Route path=path!("/admin/audit") view=|| view! { <AppShell><AdminAuditPage /></AppShell> } />
+                <Route path=path!("/admin/settings") view=|| view! { <AppShell><AdminSettingsPage /></AppShell> } />
+            </Routes>
+        </Router>
+        <ToastStack />
     }
 }

@@ -1,9 +1,10 @@
 //! Header-validated decoding, Lanczos3 resizing (`fast_image_resize 6.2.0`),
 //! and JPEG / PNG / WebP (`zenwebp 0.5.0`) encoding.
 
+use std::borrow::Cow;
 use std::io::Cursor;
 
-use fast_image_resize::images::Image as FirImage;
+use fast_image_resize::images::{Image as FirImage, ImageRef as FirImageRef};
 use fast_image_resize::{FilterType, PixelType, ResizeAlg, ResizeOptions, Resizer};
 use image::codecs::jpeg::JpegEncoder;
 use image::codecs::png::PngEncoder;
@@ -224,9 +225,8 @@ pub fn fit_within(width: u32, height: u32, max_px: u32) -> (u32, u32) {
     (dst_w.min(max_px), dst_h.min(max_px))
 }
 
-/// Resizes an image to fit within `max_px` using `fast_image_resize 6.2.0` (`Lanczos3`).
-///
-/// Preserves aspect ratio and never upscales images whose longest edge is already `<= max_px`.
+/// Resizes an image to fit within `max_px` using `fast_image_resize 6.2.0` (`Lanczos3`),
+/// moving the source buffer without extra pixel copies when already `Rgb8`/`Rgba8`.
 pub fn resize_image(image: DynamicImage, max_px: u32) -> Result<DynamicImage, CoreError> {
     let src_w = image.width();
     let src_h = image.height();
@@ -240,7 +240,10 @@ pub fn resize_image(image: DynamicImage, max_px: u32) -> Result<DynamicImage, Co
     let mut resizer = Resizer::new();
 
     if image.color().has_alpha() {
-        let src_buf = image.to_rgba8().into_raw();
+        let src_buf = match image {
+            DynamicImage::ImageRgba8(img) => img.into_raw(),
+            other => other.into_rgba8().into_raw(),
+        };
         let src_img = FirImage::from_vec_u8(src_w, src_h, src_buf, PixelType::U8x4)
             .map_err(|e| CoreError::InvalidImage(format!("resize source buffer error: {e}")))?;
         let mut dst_img = FirImage::new(dst_w, dst_h, PixelType::U8x4);
@@ -251,7 +254,10 @@ pub fn resize_image(image: DynamicImage, max_px: u32) -> Result<DynamicImage, Co
             .ok_or_else(|| CoreError::Internal("resized RGBA buffer mismatch".to_string()))?;
         Ok(DynamicImage::ImageRgba8(rgba))
     } else {
-        let src_buf = image.to_rgb8().into_raw();
+        let src_buf = match image {
+            DynamicImage::ImageRgb8(img) => img.into_raw(),
+            other => other.into_rgb8().into_raw(),
+        };
         let src_img = FirImage::from_vec_u8(src_w, src_h, src_buf, PixelType::U8x3)
             .map_err(|e| CoreError::InvalidImage(format!("resize source buffer error: {e}")))?;
         let mut dst_img = FirImage::new(dst_w, dst_h, PixelType::U8x3);
@@ -264,6 +270,61 @@ pub fn resize_image(image: DynamicImage, max_px: u32) -> Result<DynamicImage, Co
     }
 }
 
+/// Zero-copy borrowed resize reusing an existing `Resizer` across cascaded downscale steps.
+pub fn resize_image_ref(
+    image: &DynamicImage,
+    max_px: u32,
+    resizer: &mut Resizer,
+) -> Result<DynamicImage, CoreError> {
+    let src_w = image.width();
+    let src_h = image.height();
+    let (dst_w, dst_h) = fit_within(src_w, src_h, max_px);
+
+    if dst_w == src_w && dst_h == src_h {
+        return Ok(image.clone());
+    }
+
+    let options = ResizeOptions::new().resize_alg(ResizeAlg::Convolution(FilterType::Lanczos3));
+
+    if image.color().has_alpha() {
+        let rgba = borrow_or_convert_rgba8(image);
+        let src_img = FirImageRef::new(src_w, src_h, rgba.as_raw(), PixelType::U8x4)
+            .map_err(|e| CoreError::InvalidImage(format!("resize source buffer error: {e}")))?;
+        let mut dst_img = FirImage::new(dst_w, dst_h, PixelType::U8x4);
+        resizer
+            .resize(&src_img, &mut dst_img, &options)
+            .map_err(|e| CoreError::Internal(format!("image resize failed: {e}")))?;
+        let out = image::RgbaImage::from_raw(dst_w, dst_h, dst_img.into_vec())
+            .ok_or_else(|| CoreError::Internal("resized RGBA buffer mismatch".to_string()))?;
+        Ok(DynamicImage::ImageRgba8(out))
+    } else {
+        let rgb = borrow_or_convert_rgb8(image);
+        let src_img = FirImageRef::new(src_w, src_h, rgb.as_raw(), PixelType::U8x3)
+            .map_err(|e| CoreError::InvalidImage(format!("resize source buffer error: {e}")))?;
+        let mut dst_img = FirImage::new(dst_w, dst_h, PixelType::U8x3);
+        resizer
+            .resize(&src_img, &mut dst_img, &options)
+            .map_err(|e| CoreError::Internal(format!("image resize failed: {e}")))?;
+        let out = image::RgbImage::from_raw(dst_w, dst_h, dst_img.into_vec())
+            .ok_or_else(|| CoreError::Internal("resized RGB buffer mismatch".to_string()))?;
+        Ok(DynamicImage::ImageRgb8(out))
+    }
+}
+
+fn borrow_or_convert_rgb8(image: &DynamicImage) -> Cow<'_, image::RgbImage> {
+    match image.as_rgb8() {
+        Some(rgb) => Cow::Borrowed(rgb),
+        None => Cow::Owned(image.to_rgb8()),
+    }
+}
+
+fn borrow_or_convert_rgba8(image: &DynamicImage) -> Cow<'_, image::RgbaImage> {
+    match image.as_rgba8() {
+        Some(rgba) => Cow::Borrowed(rgba),
+        None => Cow::Owned(image.to_rgba8()),
+    }
+}
+
 /// Encodes an image as JPEG (stripping EXIF/IPTC/COM while optionally preserving ICC profile).
 pub fn encode_jpeg(
     image: &DynamicImage,
@@ -271,8 +332,11 @@ pub fn encode_jpeg(
     icc_profile: Option<&[u8]>,
 ) -> Result<Vec<u8>, CoreError> {
     let q = quality.clamp(1, 100);
-    let rgb = image.to_rgb8();
-    let mut out = Vec::new();
+    let rgb = borrow_or_convert_rgb8(image);
+    let approx_cap = (rgb.width() as usize)
+        .saturating_mul(rgb.height() as usize)
+        .min(2 * 1024 * 1024);
+    let mut out = Vec::with_capacity(approx_cap.max(4096));
     let mut encoder = JpegEncoder::new_with_quality(&mut out, q);
     if let Some(icc) = icc_profile
         && let Err(err) = encoder.set_icc_profile(icc.to_vec())
@@ -292,7 +356,11 @@ pub fn encode_jpeg(
 
 /// Encodes an image as PNG (stripping EXIF/text metadata while optionally preserving ICC profile).
 pub fn encode_png(image: &DynamicImage, icc_profile: Option<&[u8]>) -> Result<Vec<u8>, CoreError> {
-    let mut out = Vec::new();
+    let approx_cap = (image.width() as usize)
+        .saturating_mul(image.height() as usize)
+        .saturating_mul(2)
+        .min(4 * 1024 * 1024);
+    let mut out = Vec::with_capacity(approx_cap.max(4096));
     let mut encoder = PngEncoder::new(&mut out);
     if let Some(icc) = icc_profile
         && let Err(err) = encoder.set_icc_profile(icc.to_vec())
@@ -300,7 +368,7 @@ pub fn encode_png(image: &DynamicImage, icc_profile: Option<&[u8]>) -> Result<Ve
         tracing::warn!(error = %err, "failed to preserve ICC profile while encoding PNG");
     }
     if image.color().has_alpha() {
-        let rgba = image.to_rgba8();
+        let rgba = borrow_or_convert_rgba8(image);
         encoder
             .write_image(
                 rgba.as_raw(),
@@ -310,7 +378,7 @@ pub fn encode_png(image: &DynamicImage, icc_profile: Option<&[u8]>) -> Result<Ve
             )
             .map_err(|e| CoreError::InvalidImage(format!("PNG encode failed: {e}")))?;
     } else {
-        let rgb = image.to_rgb8();
+        let rgb = borrow_or_convert_rgb8(image);
         encoder
             .write_image(
                 rgb.as_raw(),
@@ -337,7 +405,7 @@ pub fn encode_webp_lossy(
         .with_limits(to_zenwebp_limits(limits));
 
     if image.color().has_alpha() {
-        let rgba = image.to_rgba8();
+        let rgba = borrow_or_convert_rgba8(image);
         let mut req = EncodeRequest::lossy(
             &config,
             rgba.as_raw(),
@@ -351,7 +419,7 @@ pub fn encode_webp_lossy(
         req.encode()
             .map_err(|e| CoreError::InvalidImage(format!("WebP lossy encode failed: {e}")))
     } else {
-        let rgb = image.to_rgb8();
+        let rgb = borrow_or_convert_rgb8(image);
         let mut req = EncodeRequest::lossy(
             &config,
             rgb.as_raw(),
@@ -379,7 +447,7 @@ pub fn encode_webp_lossless(
         .with_limits(to_zenwebp_limits(limits));
 
     if image.color().has_alpha() {
-        let rgba = image.to_rgba8();
+        let rgba = borrow_or_convert_rgba8(image);
         let mut req = EncodeRequest::lossless(
             &config,
             rgba.as_raw(),
@@ -393,7 +461,7 @@ pub fn encode_webp_lossless(
         req.encode()
             .map_err(|e| CoreError::InvalidImage(format!("WebP lossless encode failed: {e}")))
     } else {
-        let rgb = image.to_rgb8();
+        let rgb = borrow_or_convert_rgb8(image);
         let mut req = EncodeRequest::lossless(
             &config,
             rgb.as_raw(),

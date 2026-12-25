@@ -23,6 +23,7 @@ use axum::extract::DefaultBodyLimit;
 use axum::http::{StatusCode, header};
 use axum::middleware::from_fn_with_state;
 use axum::routing::{get, post};
+use tower_http::compression::CompressionLayer;
 use tower_http::sensitive_headers::SetSensitiveRequestHeadersLayer;
 use tower_http::timeout::TimeoutLayer;
 use xlmage_core::{AppConfig, CoreError};
@@ -93,6 +94,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/admin/", get(static_assets::serve_admin_index))
         .route("/admin/{*path}", get(static_assets::serve_admin_asset))
         .fallback(static_assets::serve_spa_asset)
+        .layer(CompressionLayer::new())
         .layer(DefaultBodyLimit::max(body_limit))
         .layer(TimeoutLayer::with_status_code(
             StatusCode::REQUEST_TIMEOUT,

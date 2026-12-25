@@ -100,12 +100,13 @@ fn push_audit_filters(qb: &mut QueryBuilder<Sqlite>, filter: &AuditLogFilter) {
 // ---------------------------------------------------------------------------
 
 pub(crate) struct SqliteJobRepo {
-    pool: SqlitePool,
+    read_pool: SqlitePool,
+    write_pool: SqlitePool,
 }
 
 impl SqliteJobRepo {
-    pub(crate) fn new(pool: SqlitePool) -> Self {
-        Self { pool }
+    pub(crate) fn new(read_pool: SqlitePool, write_pool: SqlitePool) -> Self {
+        Self { read_pool, write_pool }
     }
 }
 
@@ -127,7 +128,7 @@ impl JobRepo for SqliteJobRepo {
         .bind(input.run_after)
         .bind(input.now_ms)
         .bind(input.now_ms)
-        .fetch_one(&self.pool)
+        .fetch_one(&self.write_pool)
         .await
         .map_err(map_sqlx_error)?;
         map_job_row(&row)
@@ -146,7 +147,7 @@ impl JobRepo for SqliteJobRepo {
         let capped_limit = limit.min(500) as i64;
         let locked_until = now_ms.saturating_add(lease_ms.max(1));
 
-        let mut tx = begin_immediate(&self.pool).await?;
+        let mut tx = begin_immediate(&self.write_pool).await?;
         let rows = sqlx::query(concat!(
             "WITH candidates AS (
                 SELECT id FROM jobs
@@ -198,7 +199,7 @@ impl JobRepo for SqliteJobRepo {
         .bind(now_ms)
         .bind(job_id)
         .bind(worker_id)
-        .execute(&self.pool)
+        .execute(&self.write_pool)
         .await
         .map_err(map_sqlx_error)?;
         Ok(res.rows_affected() > 0)
@@ -230,7 +231,7 @@ impl JobRepo for SqliteJobRepo {
         .bind(now_ms)
         .bind(job_id)
         .bind(worker_id)
-        .fetch_optional(&self.pool)
+        .fetch_optional(&self.write_pool)
         .await
         .map_err(map_sqlx_error)?;
 
@@ -260,7 +261,7 @@ impl JobRepo for SqliteJobRepo {
         .bind(now_ms)
         .bind(now_ms)
         .bind(now_ms)
-        .execute(&self.pool)
+        .execute(&self.write_pool)
         .await
         .map_err(map_sqlx_error)?;
         Ok(res.rows_affected())
@@ -282,7 +283,7 @@ impl JobRepo for SqliteJobRepo {
         .bind(now_ms)
         .bind(now_ms)
         .bind(job_id)
-        .fetch_optional(&self.pool)
+        .fetch_optional(&self.write_pool)
         .await
         .map_err(map_sqlx_error)?;
         row.as_ref().map(map_job_row).transpose()
@@ -291,7 +292,7 @@ impl JobRepo for SqliteJobRepo {
     async fn find_by_id(&self, job_id: i64) -> Result<Option<Job>, CoreError> {
         let row = sqlx::query(concat!("SELECT ", job_cols!(), " FROM jobs WHERE id = ?"))
             .bind(job_id)
-            .fetch_optional(&self.pool)
+            .fetch_optional(&self.read_pool)
             .await
             .map_err(map_sqlx_error)?;
         row.as_ref().map(map_job_row).transpose()
@@ -315,7 +316,7 @@ impl JobRepo for SqliteJobRepo {
         }
         let total: i64 = count_qb
             .build_query_scalar()
-            .fetch_one(&self.pool)
+            .fetch_one(&self.read_pool)
             .await
             .map_err(map_sqlx_error)?;
 
@@ -335,7 +336,7 @@ impl JobRepo for SqliteJobRepo {
 
         let rows = list_qb
             .build()
-            .fetch_all(&self.pool)
+            .fetch_all(&self.read_pool)
             .await
             .map_err(map_sqlx_error)?;
         let items = rows
@@ -351,12 +352,13 @@ impl JobRepo for SqliteJobRepo {
 // ---------------------------------------------------------------------------
 
 pub(crate) struct SqliteAuditLogRepo {
-    pool: SqlitePool,
+    read_pool: SqlitePool,
+    write_pool: SqlitePool,
 }
 
 impl SqliteAuditLogRepo {
-    pub(crate) fn new(pool: SqlitePool) -> Self {
-        Self { pool }
+    pub(crate) fn new(read_pool: SqlitePool, write_pool: SqlitePool) -> Self {
+        Self { read_pool, write_pool }
     }
 }
 
@@ -378,7 +380,7 @@ impl AuditLogRepo for SqliteAuditLogRepo {
         .bind(&entry.client_ip)
         .bind(&details_json)
         .bind(entry.now_ms)
-        .fetch_one(&self.pool)
+        .fetch_one(&self.write_pool)
         .await
         .map_err(map_sqlx_error)?;
         map_audit_row(&row)
@@ -396,7 +398,7 @@ impl AuditLogRepo for SqliteAuditLogRepo {
         push_audit_filters(&mut count_qb, filter);
         let total: i64 = count_qb
             .build_query_scalar()
-            .fetch_one(&self.pool)
+            .fetch_one(&self.read_pool)
             .await
             .map_err(map_sqlx_error)?;
 
@@ -411,7 +413,7 @@ impl AuditLogRepo for SqliteAuditLogRepo {
 
         let rows = list_qb
             .build()
-            .fetch_all(&self.pool)
+            .fetch_all(&self.read_pool)
             .await
             .map_err(map_sqlx_error)?;
         let items = rows
@@ -427,12 +429,13 @@ impl AuditLogRepo for SqliteAuditLogRepo {
 // ---------------------------------------------------------------------------
 
 pub(crate) struct SqliteSettingsRepo {
-    pool: SqlitePool,
+    read_pool: SqlitePool,
+    write_pool: SqlitePool,
 }
 
 impl SqliteSettingsRepo {
-    pub(crate) fn new(pool: SqlitePool) -> Self {
-        Self { pool }
+    pub(crate) fn new(read_pool: SqlitePool, write_pool: SqlitePool) -> Self {
+        Self { read_pool, write_pool }
     }
 }
 
@@ -445,7 +448,7 @@ impl SettingsRepo for SqliteSettingsRepo {
             " FROM settings WHERE key = ?"
         ))
         .bind(key)
-        .fetch_optional(&self.pool)
+        .fetch_optional(&self.read_pool)
         .await
         .map_err(map_sqlx_error)?;
         row.as_ref().map(map_setting_row).transpose()
@@ -457,7 +460,7 @@ impl SettingsRepo for SqliteSettingsRepo {
             setting_cols!(),
             " FROM settings ORDER BY key ASC"
         ))
-        .fetch_all(&self.pool)
+        .fetch_all(&self.read_pool)
         .await
         .map_err(map_sqlx_error)?;
         rows.iter().map(map_setting_row).collect()
@@ -485,7 +488,7 @@ impl SettingsRepo for SqliteSettingsRepo {
         .bind(&value_str)
         .bind(updated_by)
         .bind(now_ms)
-        .fetch_one(&self.pool)
+        .fetch_one(&self.write_pool)
         .await
         .map_err(map_sqlx_error)?;
         map_setting_row(&row)
@@ -494,7 +497,7 @@ impl SettingsRepo for SqliteSettingsRepo {
     async fn delete(&self, key: &str) -> Result<bool, CoreError> {
         let res = sqlx::query("DELETE FROM settings WHERE key = ?")
             .bind(key)
-            .execute(&self.pool)
+            .execute(&self.write_pool)
             .await
             .map_err(map_sqlx_error)?;
         Ok(res.rows_affected() > 0)

@@ -943,7 +943,10 @@ pub async fn retry_job(
         Err(err) => return err.into_response(),
     };
     match state.repos.jobs.retry_failed(id, now_utc_ms()).await {
-        Ok(Some(job)) => Json(ApiResponse::ok("queued", to_job_dto(&job))).into_response(),
+        Ok(Some(job)) => {
+            state.job_notify.notify_one();
+            Json(ApiResponse::ok("queued", to_job_dto(&job))).into_response()
+        }
         Ok(None) => AppError::from_core(
             CoreError::NotFound("failed job not found".to_string()),
             instance,

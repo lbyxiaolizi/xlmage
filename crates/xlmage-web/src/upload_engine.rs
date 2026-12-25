@@ -15,7 +15,6 @@ use std::collections::{HashMap, HashSet};
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 use leptos::web_sys::{self, DragEvent, File, HtmlInputElement};
-use thaw::{ProgressBar, ProgressBarColor};
 use xlmage_shared::{AlbumDto, ImageVisibility, StorageStrategyDto, UploadDataDto};
 
 use crate::api;
@@ -957,12 +956,15 @@ pub fn UploadWorkbench(
                         let hit_sig = it.precheck_hit;
                         let note_sig = it.note;
 
-                        let pct = Signal::derive(move || status_sig.get().progress());
-                        let bar_color = Signal::derive(move || match status_sig.get() {
-                            UploadStatus::Done(_) => ProgressBarColor::Success,
-                            UploadStatus::Failed(_) => ProgressBarColor::Error,
-                            _ => ProgressBarColor::Brand,
+                        let pct = Signal::derive(move || {
+                            (status_sig.get().progress() * 100.0).round().clamp(0.0, 100.0) as u32
                         });
+                        let progress_class = move || match status_sig.get() {
+                            UploadStatus::Done(_) => "swiss-progress swiss-progress--success",
+                            UploadStatus::Failed(_) => "swiss-progress swiss-progress--error",
+                            UploadStatus::Cancelled => "swiss-progress swiss-progress--warning",
+                            _ => "swiss-progress",
+                        };
                         let badge_class = move || match status_sig.get() {
                             UploadStatus::Done(_) => "badge badge-success",
                             UploadStatus::Failed(_) => "badge badge-danger",
@@ -1001,7 +1003,18 @@ pub fn UploadWorkbench(
                                         {move || note_sig.get().map(|n| view! { <span class="hint" style="margin:0;">{n}</span> })}
                                     </div>
                                     <div style="margin-top: 6px;">
-                                        <ProgressBar value=pct max=1.0.into() color=bar_color />
+                                        <div
+                                            class=progress_class
+                                            role="progressbar"
+                                            aria-valuemin="0"
+                                            aria-valuemax="100"
+                                            aria-valuenow=move || pct.get()
+                                        >
+                                            <div
+                                                class="swiss-progress__bar"
+                                                style=move || format!("width: {}%", pct.get())
+                                            ></div>
+                                        </div>
                                     </div>
 
                                     {move || match status_sig.get() {

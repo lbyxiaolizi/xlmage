@@ -105,6 +105,59 @@ impl OpenDalBackend {
         self.options.write_concurrent.max(1)
     }
 
+    async fn open_stream_range(
+        &self,
+        key: &str,
+        range: Option<(u64, u64)>,
+    ) -> Result<ByteStream, CoreError> {
+        validate_object_key(key)?;
+        if let Some((start, end_inclusive)) = range
+            && start > end_inclusive
+        {
+            return Err(CoreError::InvalidRequest(format!(
+                "invalid byte range {start}-{end_inclusive}"
+            )));
+        }
+
+        let reader = self
+            .run_with_timeout(
+                self.options.request_timeout,
+                "open_reader",
+                Some(key),
+                self.op.reader(key),
+            )
+            .await?;
+
+        let stream = match range {
+            Some((start, end_inclusive)) => {
+                self.run_with_timeout(
+                    self.options.request_timeout,
+                    "get_range_stream",
+                    Some(key),
+                    reader.into_stream(start..=end_inclusive),
+                )
+                .await?
+            }
+            None => {
+                self.run_with_timeout(
+                    self.options.request_timeout,
+                    "get_stream",
+                    Some(key),
+                    reader.into_stream(..),
+                )
+                .await?
+            }
+        };
+
+        Ok(Box::pin(OpenDalByteStream {
+            stream,
+            current: Buffer::new(),
+            key: key.to_string(),
+            strategy_id: self.strategy_id,
+            driver: self.driver,
+        }))
+    }
+
     async fn run_with_timeout<T>(
         &self,
         timeout: Duration,
@@ -404,33 +457,16 @@ impl StorageBackend for OpenDalBackend {
     }
 
     async fn get_stream(&self, key: &str) -> Result<ByteStream, CoreError> {
-        validate_object_key(key)?;
+        self.open_stream_range(key, None).await
+    }
 
-        let reader = self
-            .run_with_timeout(
-                self.options.request_timeout,
-                "open_reader",
-                Some(key),
-                self.op.reader(key),
-            )
-            .await?;
-
-        let stream = self
-            .run_with_timeout(
-                self.options.request_timeout,
-                "get_stream",
-                Some(key),
-                reader.into_stream(..),
-            )
-            .await?;
-
-        Ok(Box::pin(OpenDalByteStream {
-            stream,
-            current: Buffer::new(),
-            key: key.to_string(),
-            strategy_id: self.strategy_id,
-            driver: self.driver,
-        }))
+    async fn get_range_stream(
+        &self,
+        key: &str,
+        start: u64,
+        end_inclusive: u64,
+    ) -> Result<ByteStream, CoreError> {
+        self.open_stream_range(key, Some((start, end_inclusive))).await
     }
 
     async fn head(&self, key: &str) -> Result<Option<ObjectMetadata>, CoreError> {

@@ -24,7 +24,7 @@ pub use error::CoreError;
 pub use media::{
     DEFAULT_MAX_IMAGE_ALLOC_BYTES, DEFAULT_MAX_IMAGE_DIMENSION, DEFAULT_MAX_IMAGE_PIXELS,
     DetectedMedia, GeneratedVariant, ImageDimensions, MediaLimits, MediaProcessor,
-    ProcessImageOptions, ProcessedImage,
+    PrecomputedHashes, ProcessImageOptions, ProcessedImage, VariantSpec,
 };
 pub use model::{
     Album, AlbumImage, ApiToken, AuditLog, AuditLogFilter, DecrementRefOutcome, DeleteImageOutcome,

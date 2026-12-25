@@ -1277,3 +1277,113 @@ async fn paginated_and_list_endpoints_accept_query_strings() {
 
     srv.task.abort();
 }
+
+#[tokio::test]
+async fn gateway_head_range_and_visibility_invalidation_security() {
+    let srv = TestServer::start("gateway-head-range").await;
+    let (admin_cookie, admin_csrf, _) = srv.setup_admin().await;
+    let (_, api_token) = srv
+        .create_api_token(&admin_cookie, &admin_csrf, &["upload", "read", "delete"])
+        .await;
+
+    let up = srv
+        .upload_bytes_with_token(&api_token, "range.png", "image/png", make_png(64, 64, 17), "public")
+        .await;
+    assert_eq!(up.status(), StatusCode::CREATED);
+    let data = up.json::<Value>().await.unwrap()["data"].clone();
+    let short_id = data["id"].as_str().unwrap().to_string();
+
+    // Warm public_meta & media_bytes RAM cache via full GET.
+    let full = srv
+        .client
+        .get(format!("{}/r/{short_id}", srv.base_url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(full.status(), StatusCode::OK);
+    let full_bytes = full.bytes().await.unwrap();
+    assert!(full_bytes.len() > 32);
+
+    // HEAD returns 200 with Content-Length + Accept-Ranges and empty body.
+    let head_resp = srv
+        .client
+        .head(format!("{}/r/{short_id}", srv.base_url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(head_resp.status(), StatusCode::OK);
+    assert_eq!(
+        head_resp.headers().get(header::ACCEPT_RANGES).unwrap(),
+        "bytes"
+    );
+    assert_eq!(
+        head_resp
+            .headers()
+            .get(header::CONTENT_LENGTH)
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        full_bytes.len().to_string()
+    );
+    assert!(head_resp.bytes().await.unwrap().is_empty());
+
+    // Single-range 206 Partial Content serves exact slice from cached RAM bytes.
+    let part_resp = srv
+        .client
+        .get(format!("{}/r/{short_id}", srv.base_url))
+        .header(header::RANGE, "bytes=0-15")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(part_resp.status(), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(
+        part_resp.headers().get(header::CONTENT_RANGE).unwrap(),
+        &format!("bytes 0-15/{}", full_bytes.len())
+    );
+    assert_eq!(part_resp.bytes().await.unwrap().as_ref(), &full_bytes[..16]);
+
+    // Out-of-bounds range returns 416 Range Not Satisfiable.
+    let oob_resp = srv
+        .client
+        .get(format!("{}/r/{short_id}", srv.base_url))
+        .header(header::RANGE, "bytes=9999999-10000000")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(oob_resp.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+
+    // Flipping public -> private invalidates public_meta + media_bytes immediately!
+    let patch_priv = srv
+        .client
+        .patch(format!("{}/api/v1/images/{short_id}", srv.base_url))
+        .header(header::AUTHORIZATION, format!("Bearer {api_token}"))
+        .json(&json!({ "visibility": "private" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(patch_priv.status(), StatusCode::OK);
+
+    let anon_after = srv
+        .client
+        .get(format!("{}/r/{short_id}", srv.base_url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(anon_after.status(), StatusCode::NOT_FOUND);
+
+    // Owner still accesses private media with no-store.
+    let owner_after = srv
+        .client
+        .get(format!("{}/r/{short_id}", srv.base_url))
+        .header(header::AUTHORIZATION, format!("Bearer {api_token}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(owner_after.status(), StatusCode::OK);
+    assert_eq!(
+        owner_after.headers().get(header::CACHE_CONTROL).unwrap(),
+        "private, no-store"
+    );
+
+    srv.task.abort();
+}

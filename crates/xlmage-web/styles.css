@@ -165,38 +165,62 @@ html.theme-switching *::after {
   border-radius: 0;
 }
 
-/* Keep Thaw provider neutral and bound to Swiss rules */
-.thaw-config-provider {
-  background-color: transparent !important;
-  color: inherit !important;
-  font-family: inherit !important;
-  font-size: inherit !important;
-  line-height: inherit !important;
-  font-weight: inherit !important;
+/* Native Swiss ProgressBar & industrial square step Spinner */
+.swiss-progress {
+  width: 100%;
+  height: 4px;
+  background-color: var(--border);
+  border-radius: 0;
+  box-shadow: none;
+  overflow: hidden;
 }
 
-/* Override Thaw ProgressBar to razor-sharp Swiss rail */
-.thaw-progress-bar {
-  height: 4px !important;
-  background-color: var(--border) !important;
-  border-radius: 0 !important;
+.swiss-progress__bar {
+  height: 100%;
+  background-color: var(--border-strong);
+  border-radius: 0;
+  box-shadow: none;
+  transition: width 120ms linear;
 }
 
-.thaw-progress-bar__bar {
-  background-color: var(--border-strong) !important;
-  border-radius: 0 !important;
+.swiss-progress--error .swiss-progress__bar {
+  background-color: var(--accent);
 }
 
-.thaw-progress-bar--error .thaw-progress-bar__bar {
-  background-color: var(--accent) !important;
+.swiss-progress--warning .swiss-progress__bar {
+  background-color: var(--block);
 }
 
-.thaw-progress-bar--warning .thaw-progress-bar__bar {
-  background-color: var(--block) !important;
+.swiss-progress--success .swiss-progress__bar {
+  background-color: var(--border-strong);
 }
 
-.thaw-progress-bar--success .thaw-progress-bar__bar {
-  background-color: var(--border-strong) !important;
+.swiss-spinner {
+  display: inline-block;
+  width: 14px;
+  height: 14px;
+  border: 2px solid var(--border);
+  border-top-color: var(--border-strong);
+  border-radius: 0;
+  box-shadow: none;
+  flex-shrink: 0;
+  animation: swiss-spin 650ms steps(4, end) infinite;
+}
+
+@keyframes swiss-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .swiss-spinner {
+    animation: none;
+    border-color: var(--border-strong);
+  }
+  .swiss-progress__bar {
+    transition: none;
+  }
 }
 
 a {

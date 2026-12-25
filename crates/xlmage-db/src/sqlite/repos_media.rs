@@ -211,12 +211,13 @@ fn image_sort_order_by(sort: ImageSort) -> &'static str {
 // ---------------------------------------------------------------------------
 
 pub(crate) struct SqliteAlbumRepo {
-    pool: SqlitePool,
+    read_pool: SqlitePool,
+    write_pool: SqlitePool,
 }
 
 impl SqliteAlbumRepo {
-    pub(crate) fn new(pool: SqlitePool) -> Self {
-        Self { pool }
+    pub(crate) fn new(read_pool: SqlitePool, write_pool: SqlitePool) -> Self {
+        Self { read_pool, write_pool }
     }
 }
 
@@ -225,7 +226,7 @@ impl AlbumRepo for SqliteAlbumRepo {
     async fn find_by_id(&self, id: i64) -> Result<Option<Album>, CoreError> {
         let row = sqlx::query(concat!("SELECT ", album_cols!(), " FROM albums WHERE id = ?"))
             .bind(id)
-            .fetch_optional(&self.pool)
+            .fetch_optional(&self.read_pool)
             .await
             .map_err(map_sqlx_error)?;
         row.as_ref().map(map_album_row).transpose()
@@ -238,7 +239,7 @@ impl AlbumRepo for SqliteAlbumRepo {
             " FROM albums WHERE short_id = ?"
         ))
         .bind(short_id)
-        .fetch_optional(&self.pool)
+        .fetch_optional(&self.read_pool)
         .await
         .map_err(map_sqlx_error)?;
         row.as_ref().map(map_album_row).transpose()
@@ -252,7 +253,7 @@ impl AlbumRepo for SqliteAlbumRepo {
         let (limit, offset) = clamp_pagination(pagination.limit, pagination.offset);
         let total: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM albums WHERE owner_id = ?")
             .bind(owner_id)
-            .fetch_one(&self.pool)
+            .fetch_one(&self.read_pool)
             .await
             .map_err(map_sqlx_error)?;
 
@@ -267,7 +268,7 @@ impl AlbumRepo for SqliteAlbumRepo {
         .bind(owner_id)
         .bind(limit)
         .bind(offset)
-        .fetch_all(&self.pool)
+        .fetch_all(&self.read_pool)
         .await
         .map_err(map_sqlx_error)?;
         let items = rows
@@ -285,7 +286,7 @@ impl AlbumRepo for SqliteAlbumRepo {
             WHERE ai.album_id = ? AND i.state != 'deleted'",
         )
         .bind(album_id)
-        .fetch_one(&self.pool)
+        .fetch_one(&self.read_pool)
         .await
         .map_err(map_sqlx_error)
     }
@@ -305,7 +306,7 @@ impl AlbumRepo for SqliteAlbumRepo {
         .bind(input.visibility.as_str())
         .bind(input.now_ms)
         .bind(input.now_ms)
-        .fetch_one(&self.pool)
+        .fetch_one(&self.write_pool)
         .await
         .map_err(map_sqlx_error)?;
         map_album_row(&row)
@@ -318,7 +319,7 @@ impl AlbumRepo for SqliteAlbumRepo {
         patch: UpdateAlbum,
         now_ms: TimestampMs,
     ) -> Result<Option<Album>, CoreError> {
-        let mut tx = begin_immediate(&self.pool).await?;
+        let mut tx = begin_immediate(&self.write_pool).await?;
         let existing_row = match owner_scope {
             Some(owner_id) => {
                 sqlx::query(concat!(
@@ -373,7 +374,7 @@ impl AlbumRepo for SqliteAlbumRepo {
         owner_scope: OwnerScope,
         now_ms: TimestampMs,
     ) -> Result<bool, CoreError> {
-        let mut tx = begin_immediate(&self.pool).await?;
+        let mut tx = begin_immediate(&self.write_pool).await?;
         let res = match owner_scope {
             Some(owner_id) => {
                 sqlx::query("DELETE FROM albums WHERE id = ? AND owner_id = ?")
@@ -418,7 +419,7 @@ impl AlbumRepo for SqliteAlbumRepo {
         if image_ids.is_empty() {
             return Ok(0);
         }
-        let mut tx = begin_immediate(&self.pool).await?;
+        let mut tx = begin_immediate(&self.write_pool).await?;
         let mut next_order: i32 = sqlx::query_scalar(
             "SELECT COALESCE(MAX(sort_order) + 1, 0) FROM album_images WHERE album_id = ?",
         )
@@ -454,7 +455,7 @@ impl AlbumRepo for SqliteAlbumRepo {
         let res = sqlx::query("DELETE FROM album_images WHERE album_id = ? AND image_id = ?")
             .bind(album_id)
             .bind(image_id)
-            .execute(&self.pool)
+            .execute(&self.write_pool)
             .await
             .map_err(map_sqlx_error)?;
         Ok(res.rows_affected() > 0)
@@ -468,7 +469,7 @@ impl AlbumRepo for SqliteAlbumRepo {
             ORDER BY sort_order ASC, added_at ASC, image_id ASC",
         )
         .bind(album_id)
-        .fetch_all(&self.pool)
+        .fetch_all(&self.read_pool)
         .await
         .map_err(map_sqlx_error)?;
         rows.iter()
@@ -488,7 +489,7 @@ impl AlbumRepo for SqliteAlbumRepo {
             "SELECT album_id FROM album_images WHERE image_id = ? ORDER BY album_id ASC",
         )
         .bind(image_id)
-        .fetch_all(&self.pool)
+        .fetch_all(&self.read_pool)
         .await
         .map_err(map_sqlx_error)
     }
@@ -506,7 +507,7 @@ impl AlbumRepo for SqliteAlbumRepo {
             WHERE ai.album_id = ? AND i.state != 'deleted'",
         )
         .bind(album_id)
-        .fetch_one(&self.pool)
+        .fetch_one(&self.read_pool)
         .await
         .map_err(map_sqlx_error)?;
 
@@ -523,7 +524,7 @@ impl AlbumRepo for SqliteAlbumRepo {
         .bind(album_id)
         .bind(limit)
         .bind(offset)
-        .fetch_all(&self.pool)
+        .fetch_all(&self.read_pool)
         .await
         .map_err(map_sqlx_error)?;
         let items = rows
@@ -539,12 +540,13 @@ impl AlbumRepo for SqliteAlbumRepo {
 // ---------------------------------------------------------------------------
 
 pub(crate) struct SqliteImageRepo {
-    pool: SqlitePool,
+    read_pool: SqlitePool,
+    write_pool: SqlitePool,
 }
 
 impl SqliteImageRepo {
-    pub(crate) fn new(pool: SqlitePool) -> Self {
-        Self { pool }
+    pub(crate) fn new(read_pool: SqlitePool, write_pool: SqlitePool) -> Self {
+        Self { read_pool, write_pool }
     }
 }
 
@@ -553,7 +555,7 @@ impl ImageRepo for SqliteImageRepo {
     async fn find_by_id(&self, id: i64) -> Result<Option<ImageRecord>, CoreError> {
         let row = sqlx::query(concat!("SELECT ", image_cols!(), " FROM images WHERE id = ?"))
             .bind(id)
-            .fetch_optional(&self.pool)
+            .fetch_optional(&self.read_pool)
             .await
             .map_err(map_sqlx_error)?;
         row.as_ref().map(map_image_row).transpose()
@@ -566,7 +568,7 @@ impl ImageRepo for SqliteImageRepo {
             " FROM images WHERE short_id = ?"
         ))
         .bind(short_id)
-        .fetch_optional(&self.pool)
+        .fetch_optional(&self.read_pool)
         .await
         .map_err(map_sqlx_error)?;
         row.as_ref().map(map_image_row).transpose()
@@ -584,7 +586,7 @@ impl ImageRepo for SqliteImageRepo {
             WHERE i.short_id = ?"
         ))
         .bind(short_id)
-        .fetch_optional(&self.pool)
+        .fetch_optional(&self.read_pool)
         .await
         .map_err(map_sqlx_error)?;
         row.as_ref().map(map_image_with_object_row).transpose()
@@ -600,7 +602,7 @@ impl ImageRepo for SqliteImageRepo {
             " FROM images WHERE delete_token_hash = ?"
         ))
         .bind(delete_token_hash)
-        .fetch_optional(&self.pool)
+        .fetch_optional(&self.read_pool)
         .await
         .map_err(map_sqlx_error)?;
         row.as_ref().map(map_image_row).transpose()
@@ -619,7 +621,7 @@ impl ImageRepo for SqliteImageRepo {
         push_image_filters(&mut count_qb, filter);
         let total: i64 = count_qb
             .build_query_scalar()
-            .fetch_one(&self.pool)
+            .fetch_one(&self.read_pool)
             .await
             .map_err(map_sqlx_error)?;
 
@@ -637,7 +639,7 @@ impl ImageRepo for SqliteImageRepo {
 
         let rows = list_qb
             .build()
-            .fetch_all(&self.pool)
+            .fetch_all(&self.read_pool)
             .await
             .map_err(map_sqlx_error)?;
         let items = rows
@@ -667,7 +669,7 @@ impl ImageRepo for SqliteImageRepo {
         .bind(input.expires_at)
         .bind(input.now_ms)
         .bind(input.now_ms)
-        .fetch_one(&self.pool)
+        .fetch_one(&self.write_pool)
         .await
         .map_err(map_sqlx_error)?;
         map_image_row(&row)
@@ -680,7 +682,7 @@ impl ImageRepo for SqliteImageRepo {
         variant_job: Option<NewJob>,
     ) -> Result<(StorageObject, ImageRecord, Option<Job>), CoreError> {
         validate_mvp_image_visibility(image.visibility)?;
-        let mut tx = begin_immediate(&self.pool).await?;
+        let mut tx = begin_immediate(&self.write_pool).await?;
 
         let obj_row = sqlx::query(
             "INSERT INTO storage_objects (
@@ -772,7 +774,7 @@ impl ImageRepo for SqliteImageRepo {
         now_ms: TimestampMs,
     ) -> Result<Option<ImageRecord>, CoreError> {
         validate_mvp_image_visibility(image.visibility)?;
-        let mut tx = begin_immediate(&self.pool).await?;
+        let mut tx = begin_immediate(&self.write_pool).await?;
 
         // Must guard with state = 'active' and assert rows_affected == 1 to avoid resurrecting deleting objects.
         let bumped = sqlx::query(
@@ -826,7 +828,7 @@ impl ImageRepo for SqliteImageRepo {
         if let Some(vis) = patch.visibility {
             validate_mvp_image_visibility(vis)?;
         }
-        let mut tx = begin_immediate(&self.pool).await?;
+        let mut tx = begin_immediate(&self.write_pool).await?;
         let existing_row = match owner_scope {
             Some(owner_id) => {
                 sqlx::query(concat!(
@@ -886,7 +888,7 @@ impl ImageRepo for SqliteImageRepo {
         owner_scope: OwnerScope,
         now_ms: TimestampMs,
     ) -> Result<DeleteImageOutcome, CoreError> {
-        let mut tx = begin_immediate(&self.pool).await?;
+        let mut tx = begin_immediate(&self.write_pool).await?;
 
         let deleted_row = match owner_scope {
             Some(owner_id) => {
@@ -1004,7 +1006,7 @@ impl ImageRepo for SqliteImageRepo {
         now_ms: TimestampMs,
         limit: i64,
     ) -> Result<Vec<i64>, CoreError> {
-        let mut tx = begin_immediate(&self.pool).await?;
+        let mut tx = begin_immediate(&self.write_pool).await?;
         let mut ids: Vec<i64> = sqlx::query_scalar(
             "UPDATE images
             SET state = 'expired', updated_at = ?
@@ -1035,7 +1037,7 @@ impl ImageRepo for SqliteImageRepo {
             LIMIT ?",
         )
         .bind(clamp_limit(limit))
-        .fetch_all(&self.pool)
+        .fetch_all(&self.read_pool)
         .await
         .map_err(map_sqlx_error)
     }
@@ -1046,12 +1048,13 @@ impl ImageRepo for SqliteImageRepo {
 // ---------------------------------------------------------------------------
 
 pub(crate) struct SqliteShareLinkRepo {
-    pool: SqlitePool,
+    read_pool: SqlitePool,
+    write_pool: SqlitePool,
 }
 
 impl SqliteShareLinkRepo {
-    pub(crate) fn new(pool: SqlitePool) -> Self {
-        Self { pool }
+    pub(crate) fn new(read_pool: SqlitePool, write_pool: SqlitePool) -> Self {
+        Self { read_pool, write_pool }
     }
 }
 
@@ -1064,7 +1067,7 @@ impl ShareLinkRepo for SqliteShareLinkRepo {
             " FROM share_links WHERE id = ?"
         ))
         .bind(id)
-        .fetch_optional(&self.pool)
+        .fetch_optional(&self.read_pool)
         .await
         .map_err(map_sqlx_error)?;
         row.as_ref().map(map_share_row).transpose()
@@ -1077,7 +1080,7 @@ impl ShareLinkRepo for SqliteShareLinkRepo {
             " FROM share_links WHERE code = ?"
         ))
         .bind(code)
-        .fetch_optional(&self.pool)
+        .fetch_optional(&self.read_pool)
         .await
         .map_err(map_sqlx_error)?;
         row.as_ref().map(map_share_row).transpose()
@@ -1091,7 +1094,7 @@ impl ShareLinkRepo for SqliteShareLinkRepo {
         let (limit, offset) = clamp_pagination(pagination.limit, pagination.offset);
         let total: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM share_links WHERE owner_id = ?")
             .bind(owner_id)
-            .fetch_one(&self.pool)
+            .fetch_one(&self.read_pool)
             .await
             .map_err(map_sqlx_error)?;
         let rows = sqlx::query(concat!(
@@ -1105,7 +1108,7 @@ impl ShareLinkRepo for SqliteShareLinkRepo {
         .bind(owner_id)
         .bind(limit)
         .bind(offset)
-        .fetch_all(&self.pool)
+        .fetch_all(&self.read_pool)
         .await
         .map_err(map_sqlx_error)?;
         let items = rows
@@ -1129,7 +1132,7 @@ impl ShareLinkRepo for SqliteShareLinkRepo {
         ))
         .bind(target_type.as_str())
         .bind(target_id)
-        .fetch_all(&self.pool)
+        .fetch_all(&self.read_pool)
         .await
         .map_err(map_sqlx_error)?;
         rows.iter().map(map_share_row).collect()
@@ -1150,7 +1153,7 @@ impl ShareLinkRepo for SqliteShareLinkRepo {
         .bind(&input.password_hash)
         .bind(input.expires_at)
         .bind(input.now_ms)
-        .fetch_one(&self.pool)
+        .fetch_one(&self.write_pool)
         .await
         .map_err(map_sqlx_error)?;
         map_share_row(&row)
@@ -1171,7 +1174,7 @@ impl ShareLinkRepo for SqliteShareLinkRepo {
                 .bind(now_ms)
                 .bind(id)
                 .bind(owner_id)
-                .execute(&self.pool)
+                .execute(&self.write_pool)
                 .await
             }
             None => {
@@ -1181,7 +1184,7 @@ impl ShareLinkRepo for SqliteShareLinkRepo {
                 )
                 .bind(now_ms)
                 .bind(id)
-                .execute(&self.pool)
+                .execute(&self.write_pool)
                 .await
             }
         }
@@ -1202,7 +1205,7 @@ impl ShareLinkRepo for SqliteShareLinkRepo {
         .bind(now_ms)
         .bind(target_type.as_str())
         .bind(target_id)
-        .execute(&self.pool)
+        .execute(&self.write_pool)
         .await
         .map_err(map_sqlx_error)?;
         Ok(res.rows_affected())

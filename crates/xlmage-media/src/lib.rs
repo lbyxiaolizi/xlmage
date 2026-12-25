@@ -10,7 +10,7 @@ pub mod strip;
 pub use codec::{
     DecodedImage, decode_webp_with_limits, decode_with_limits, encode_jpeg, encode_png,
     encode_webp_lossless, encode_webp_lossy, fit_within, mime_to_image_format,
-    probe_dimensions_with_mime, resize_image, to_image_limits, to_zenwebp_limits,
+    probe_dimensions_with_mime, resize_image, resize_image_ref, to_image_limits, to_zenwebp_limits,
     validate_dimensions,
 };
 pub use detect::{

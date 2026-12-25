@@ -4,7 +4,6 @@ use leptos::prelude::*;
 use leptos::task::spawn_local;
 use leptos_router::components::A;
 use leptos_router::hooks::{use_location, use_navigate};
-use thaw::{Spinner, SpinnerSize};
 use xlmage_shared::{AlbumDto, ImageSummaryDto, UserRole};
 
 use crate::api::{self, ImageListParams};
@@ -322,7 +321,7 @@ pub fn AppShell(children: ChildrenFn) -> impl IntoView {
         {move || match state.auth.get() {
             AuthState::Loading => view! {
                 <div class="auth-loading">
-                    <Spinner size=SpinnerSize::Small />
+                    <span class="swiss-spinner" role="status" aria-label="Loading"></span>
                     <span>{move || t!(i18n, loading)}</span>
                 </div>
             }.into_any(),
@@ -459,7 +458,7 @@ pub fn AppShell(children: ChildrenFn) -> impl IntoView {
                     </div>
                 }.into_any()
             }
-            _ => view! { <div class="auth-loading"><Spinner size=SpinnerSize::Small /></div> }.into_any(),
+            _ => view! { <div class="auth-loading"><span class="swiss-spinner" role="status" aria-label="Loading"></span></div> }.into_any(),
         }}
     }
 }

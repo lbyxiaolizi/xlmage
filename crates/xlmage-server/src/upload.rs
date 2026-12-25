@@ -16,8 +16,9 @@ use xlmage_core::security::{
     hex_encode_lower, render_key_template, sha256_hex,
 };
 use xlmage_core::{
-    CoreError, JobPayload, NewImageRecord, NewJob, NewStorageObject, ProcessImageOptions,
-    PutObjectRequest, RateLimitDecision, RateLimitQuota, RoleGroup, StorageStrategy, now_utc_ms,
+    CoreError, JobPayload, NewImageRecord, NewJob, NewStorageObject, PrecomputedHashes,
+    ProcessImageOptions, PutObjectRequest, RateLimitDecision, RateLimitQuota, RoleGroup,
+    StorageStrategy, now_utc_ms,
 };
 use xlmage_shared::{
     ApiResponse, DEFAULT_SHORT_ID_LEN, ImageState, ImageVisibility, Permission, ShortId,
@@ -34,6 +35,7 @@ use crate::urls::{
 };
 
 const MAX_SNIFF_HEADER_BYTES: usize = 64 * 1024;
+const IN_MEMORY_SPOOL_LIMIT: usize = 4 * 1024 * 1024;
 const MAX_EXPIRES_IN_SECONDS: u64 = 10 * 365 * 24 * 3600; // 10 years
 
 /// RAII guard guaranteeing temporary upload files are deleted on every exit path.
@@ -59,10 +61,22 @@ impl Drop for TempFileGuard {
     }
 }
 
+enum StagedPayload {
+    Memory(Bytes),
+    File(TempFileGuard),
+}
+
+impl StagedPayload {
+    async fn cleanup(self) {
+        if let Self::File(guard) = self {
+            guard.cleanup().await;
+        }
+    }
+}
+
 struct StagedUpload {
-    temp_guard: TempFileGuard,
+    payload: StagedPayload,
     original_filename: String,
-    size_bytes: u64,
     blake3_hex: String,
     sha256_hex: String,
 }
@@ -296,7 +310,7 @@ pub(crate) async fn execute_upload(
         ImageVisibility::Public
     };
     if !visibility.is_mvp_db_supported() {
-        staged.temp_guard.cleanup().await;
+        staged.payload.cleanup().await;
         return Err(AppError::from_core(
             CoreError::InvalidRequest("visibility 'unlisted' is not supported in MVP".to_string()),
             instance,
@@ -307,7 +321,7 @@ pub(crate) async fn execute_upload(
     let strategy = match resolve_group_strategy(state, group.id, form.strategy_id).await {
         Ok(s) => s,
         Err(err) => {
-            staged.temp_guard.cleanup().await;
+            staged.payload.cleanup().await;
             return Err(AppError::from_core(err, instance, trace_id));
         }
     };
@@ -316,7 +330,7 @@ pub(crate) async fn execute_upload(
     let target_album = match form.album_id {
         Some(ref album_short_id) => {
             let Some(ref a) = auth else {
-                staged.temp_guard.cleanup().await;
+                staged.payload.cleanup().await;
                 return Err(AppError::from_core(
                     CoreError::Forbidden(
                         "authentication required to upload into an album".to_string(),
@@ -328,7 +342,7 @@ pub(crate) async fn execute_upload(
             let album = match state.repos.albums.find_by_short_id(album_short_id.as_str()).await {
                 Ok(Some(alb)) => alb,
                 Ok(None) => {
-                    staged.temp_guard.cleanup().await;
+                    staged.payload.cleanup().await;
                     return Err(AppError::from_core(
                         CoreError::NotFound("album not found".to_string()),
                         instance,
@@ -336,12 +350,12 @@ pub(crate) async fn execute_upload(
                     ));
                 }
                 Err(err) => {
-                    staged.temp_guard.cleanup().await;
+                    staged.payload.cleanup().await;
                     return Err(AppError::from_core(err, instance, trace_id));
                 }
             };
             if !a.is_admin() && album.owner_id != a.user.id {
-                staged.temp_guard.cleanup().await;
+                staged.payload.cleanup().await;
                 return Err(AppError::from_core(
                     CoreError::NotFound("album not found".to_string()),
                     instance,
@@ -374,16 +388,8 @@ async fn stream_field_to_temp(
     original_filename: String,
     max_bytes: u64,
 ) -> Result<StagedUpload, CoreError> {
-    let temp_path = state
-        .config
-        .media
-        .temp_dir
-        .join(format!("{}.upload", generate_object_uuid()));
-    let guard = TempFileGuard::new(temp_path.clone());
-
-    let mut file = tokio::fs::File::create(&temp_path).await.map_err(|e| {
-        CoreError::Internal(format!("failed to create upload temp file: {e}"))
-    })?;
+    let mut mem_buf: Vec<u8> = Vec::new();
+    let mut spilled: Option<(TempFileGuard, tokio::fs::File)> = None;
     let mut blake3_hasher = blake3::Hasher::new();
     let mut sha256_hasher = Sha256::new();
     let mut total: u64 = 0;
@@ -393,8 +399,10 @@ async fn stream_field_to_temp(
     })? {
         total = total.saturating_add(chunk.len() as u64);
         if total > max_bytes {
-            drop(file);
-            guard.cleanup().await;
+            if let Some((guard, file)) = spilled.take() {
+                drop(file);
+                guard.cleanup().await;
+            }
             return Err(CoreError::FileTooLarge {
                 actual: total,
                 limit: max_bytes,
@@ -402,28 +410,62 @@ async fn stream_field_to_temp(
         }
         blake3_hasher.update(&chunk);
         sha256_hasher.update(&chunk);
-        file.write_all(&chunk).await.map_err(|e| {
-            CoreError::Internal(format!("failed writing upload temp file: {e}"))
+
+        if let Some((_, ref mut file)) = spilled {
+            file.write_all(&chunk).await.map_err(|e| {
+                CoreError::Internal(format!("failed writing upload temp file: {e}"))
+            })?;
+        } else if mem_buf.len().saturating_add(chunk.len()) <= IN_MEMORY_SPOOL_LIMIT {
+            if mem_buf.is_empty() {
+                mem_buf.reserve(chunk.len().clamp(16 * 1024, IN_MEMORY_SPOOL_LIMIT));
+            }
+            mem_buf.extend_from_slice(&chunk);
+        } else {
+            let temp_path = state
+                .config
+                .media
+                .temp_dir
+                .join(format!("{}.upload", generate_object_uuid()));
+            let guard = TempFileGuard::new(temp_path.clone());
+            let mut file = tokio::fs::File::create(&temp_path).await.map_err(|e| {
+                CoreError::Internal(format!("failed to create upload temp file: {e}"))
+            })?;
+            if !mem_buf.is_empty() {
+                file.write_all(&mem_buf).await.map_err(|e| {
+                    CoreError::Internal(format!("failed spilling upload buffer: {e}"))
+                })?;
+                mem_buf = Vec::new();
+            }
+            file.write_all(&chunk).await.map_err(|e| {
+                CoreError::Internal(format!("failed writing upload temp file: {e}"))
+            })?;
+            spilled = Some((guard, file));
+        }
+    }
+
+    let payload = if let Some((guard, mut file)) = spilled {
+        file.flush().await.map_err(|e| {
+            CoreError::Internal(format!("failed flushing upload temp file: {e}"))
         })?;
-    }
-
-    file.flush().await.map_err(|e| {
-        CoreError::Internal(format!("failed flushing upload temp file: {e}"))
-    })?;
-    drop(file);
-
-    if total == 0 {
-        guard.cleanup().await;
-        return Err(CoreError::InvalidRequest("uploaded file is empty".to_string()));
-    }
+        drop(file);
+        if total == 0 {
+            guard.cleanup().await;
+            return Err(CoreError::InvalidRequest("uploaded file is empty".to_string()));
+        }
+        StagedPayload::File(guard)
+    } else {
+        if total == 0 {
+            return Err(CoreError::InvalidRequest("uploaded file is empty".to_string()));
+        }
+        StagedPayload::Memory(Bytes::from(mem_buf))
+    };
 
     let b3 = blake3_hasher.finalize().to_hex().to_string();
     let s256 = hex_encode_lower(sha256_hasher.finalize().as_slice());
 
     Ok(StagedUpload {
-        temp_guard: guard,
+        payload,
         original_filename,
-        size_bytes: total,
         blake3_hex: b3,
         sha256_hex: s256,
     })
@@ -443,42 +485,53 @@ async fn complete_staged_upload(
 ) -> Result<UploadDataDto, CoreError> {
     let settings = state.system_settings().await?;
 
-    // Step 4: Magic-byte sniffing from leading 64 KiB (never trust client Content-Type).
-    let mut header_buf = vec![0u8; MAX_SNIFF_HEADER_BYTES.min(staged.size_bytes as usize)];
-    {
-        let mut f = tokio::fs::File::open(&staged.temp_guard.path)
-            .await
-            .map_err(|e| CoreError::Internal(format!("failed reopening temp file: {e}")))?;
-        let n = f
-            .read(&mut header_buf)
-            .await
-            .map_err(|e| CoreError::Internal(format!("failed reading temp file header: {e}")))?;
-        header_buf.truncate(n);
-    }
+    // Step 4: Magic-byte sniffing from leading <= 64 KiB (never trust client Content-Type).
+    let detected = match &staged.payload {
+        StagedPayload::Memory(mem) => {
+            let len = MAX_SNIFF_HEADER_BYTES.min(mem.len());
+            state.media.detect_media(&mem[..len])?
+        }
+        StagedPayload::File(guard) => {
+            let mut header_buf = vec![0u8; MAX_SNIFF_HEADER_BYTES];
+            let mut f = tokio::fs::File::open(&guard.path)
+                .await
+                .map_err(|e| CoreError::Internal(format!("failed reopening temp file: {e}")))?;
+            let n = f.read(&mut header_buf).await.map_err(|e| {
+                CoreError::Internal(format!("failed reading temp file header: {e}"))
+            })?;
+            header_buf.truncate(n);
+            state.media.detect_media(&header_buf)?
+        }
+    };
 
-    let detected = state.media.detect_media(&header_buf)?;
     if is_svg_mime(&detected.mime) && !settings.allow_svg_upload {
-        staged.temp_guard.cleanup().await;
+        staged.payload.cleanup().await;
         return Err(CoreError::MimeNotAllowed(
             "Magic byte sniffing detected 'image/svg+xml', which is disallowed by policy."
                 .to_string(),
         ));
     }
     if !group.config().allows_mime(&detected.mime) {
-        staged.temp_guard.cleanup().await;
+        staged.payload.cleanup().await;
         return Err(CoreError::MimeNotAllowed(format!(
             "MIME type '{}' is not allowed for this role group",
             detected.mime
         )));
     }
 
-    // Load staged bytes (already bounded by group.max_file_bytes <= global_max_body_bytes).
-    let raw_bytes = Bytes::from(
-        tokio::fs::read(&staged.temp_guard.path)
-            .await
-            .map_err(|e| CoreError::Internal(format!("failed reading temp upload: {e}")))?,
-    );
-    let temp_guard = staged.temp_guard;
+    // Load staged bytes (zero-copy move from RAM spool, or single read from disk above 4 MiB).
+    let raw_bytes = match staged.payload {
+        StagedPayload::Memory(mem) => mem,
+        StagedPayload::File(guard) => {
+            let bytes = Bytes::from(
+                tokio::fs::read(&guard.path)
+                    .await
+                    .map_err(|e| CoreError::Internal(format!("failed reading temp upload: {e}")))?,
+            );
+            guard.cleanup().await;
+            bytes
+        }
+    };
 
     // Step 5 & Step 6: Validate dimensions & normalize (EXIF orientation BEFORE strip, keep animations).
     let is_svg = is_svg_mime(&detected.mime);
@@ -498,12 +551,15 @@ async fn complete_staged_upload(
                 false,
             )
         } else {
-            // Re-run detection on full bytes so animated PNG/WebP/GIF markers beyond 64 KiB are caught.
-            let full_detected = state.media.detect_media(&raw_bytes)?;
-            let _dims = state.media.probe_dimensions(&raw_bytes, &state.media_limits)?;
+            // Re-run detection beyond 64 KiB when needed so animated APNG/WebP/GIF markers are caught.
+            let full_detected = if raw_bytes.len() <= MAX_SNIFF_HEADER_BYTES {
+                detected
+            } else {
+                state.media.detect_media(&raw_bytes)?
+            };
             let processed = state
                 .media
-                .process_upload(
+                .process_upload_with_hashes(
                     raw_bytes,
                     ProcessImageOptions {
                         strip_exif: group.strip_exif,
@@ -512,6 +568,10 @@ async fn complete_staged_upload(
                         is_animated: full_detected.is_animated,
                         limits: state.media_limits,
                     },
+                    Some(PrecomputedHashes {
+                        blake3: staged.blake3_hex,
+                        sha256: staged.sha256_hex,
+                    }),
                 )
                 .await?;
             (
@@ -526,9 +586,6 @@ async fn complete_staged_upload(
                 true,
             )
         };
-
-    // Temp file is no longer needed once bytes are safely in memory.
-    temp_guard.cleanup().await;
 
     let now_ms = now_utc_ms();
     let expires_at = expires_in_seconds.map(|s| now_ms.saturating_add((s as i64).saturating_mul(1_000)));
@@ -545,6 +602,8 @@ async fn complete_staged_upload(
     // Steps 7-9: Tenant-scoped dedup with race retry loop.
     let mut deduplicated = false;
     let mut created_image = None;
+    let mut persisted_object_key = String::new();
+    let mut spawned_variant_job = false;
 
     for attempt in 0..2 {
         // Step 7: Per-tenant dedup lookup (NEVER for guests where owner_id is None).
@@ -574,6 +633,7 @@ async fn complete_staged_upload(
                 .await?
             {
                 deduplicated = true;
+                persisted_object_key = existing.object_key;
                 created_image = Some(inserted);
                 break;
             }
@@ -646,7 +706,9 @@ async fn complete_staged_upload(
             .create_with_new_object(new_obj, new_img, variant_job)
             .await
         {
-            Ok((_obj, img, _job)) => {
+            Ok((_obj, img, job)) => {
+                persisted_object_key = object_key;
+                spawned_variant_job = job.is_some();
                 created_image = Some(img);
                 break;
             }
@@ -664,6 +726,10 @@ async fn complete_staged_upload(
                 return Err(err);
             }
         }
+    }
+
+    if spawned_variant_job {
+        state.job_notify.notify_one();
     }
 
     let image = created_image
@@ -701,7 +767,7 @@ async fn complete_staged_upload(
             id: image.object_id,
             owner_id,
             strategy_id: strategy.id,
-            object_key: String::new(),
+            object_key: persisted_object_key,
             blake3: final_blake3.clone(),
             sha256: final_sha256.clone(),
             size_bytes: final_size as i64,
@@ -715,36 +781,16 @@ async fn complete_staged_upload(
             updated_at: now_ms,
         },
     };
-    let (url, viewer_url, thumb_url, medium_url, del_url) = if visibility == ImageVisibility::Public {
-        // Re-fetch with object_key when strategy has CDN public_url_base.
-        let url = if strategy.public_url_base.is_some() {
-            let full = state
-                .repos
-                .images
-                .find_with_object_by_short_id(image.short_id.as_str())
-                .await?
-                .unwrap_or(fake_item);
-            image_primary_url(base, Some(strategy), &full)?
-        } else {
-            image_primary_url(base, None, &fake_item)?
-        };
-        (
-            url,
-            image_viewer_url(base, image.short_id.as_str())?,
-            image_variant_url(base, image.short_id.as_str(), "thumb")?,
-            image_variant_url(base, image.short_id.as_str(), "medium")?,
-            image_delete_url(base, &delete_token)?,
-        )
+    let strategy_for_url = if visibility == ImageVisibility::Public {
+        Some(strategy)
     } else {
-        let url = image_primary_url(base, None, &fake_item)?;
-        (
-            url,
-            image_viewer_url(base, image.short_id.as_str())?,
-            image_variant_url(base, image.short_id.as_str(), "thumb")?,
-            image_variant_url(base, image.short_id.as_str(), "medium")?,
-            image_delete_url(base, &delete_token)?,
-        )
+        None
     };
+    let url = image_primary_url(base, strategy_for_url, &fake_item)?;
+    let viewer_url = image_viewer_url(base, image.short_id.as_str())?;
+    let thumb_url = image_variant_url(base, image.short_id.as_str(), "thumb")?;
+    let medium_url = image_variant_url(base, image.short_id.as_str(), "medium")?;
+    let del_url = image_delete_url(base, &delete_token)?;
 
     let links = build_image_links(&url, &image.original_filename);
     Ok(UploadDataDto {

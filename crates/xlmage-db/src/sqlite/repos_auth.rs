@@ -120,12 +120,13 @@ fn map_api_token_row(row: &SqliteRow) -> Result<ApiToken, CoreError> {
 // ---------------------------------------------------------------------------
 
 pub(crate) struct SqliteRoleGroupRepo {
-    pool: SqlitePool,
+    read_pool: SqlitePool,
+    write_pool: SqlitePool,
 }
 
 impl SqliteRoleGroupRepo {
-    pub(crate) fn new(pool: SqlitePool) -> Self {
-        Self { pool }
+    pub(crate) fn new(read_pool: SqlitePool, write_pool: SqlitePool) -> Self {
+        Self { read_pool, write_pool }
     }
 }
 
@@ -138,7 +139,7 @@ impl RoleGroupRepo for SqliteRoleGroupRepo {
             " FROM role_groups WHERE id = ?"
         ))
         .bind(id)
-        .fetch_optional(&self.pool)
+        .fetch_optional(&self.read_pool)
         .await
         .map_err(map_sqlx_error)?;
         row.as_ref().map(map_role_group_row).transpose()
@@ -151,7 +152,7 @@ impl RoleGroupRepo for SqliteRoleGroupRepo {
             " FROM role_groups WHERE slug = ?"
         ))
         .bind(slug)
-        .fetch_optional(&self.pool)
+        .fetch_optional(&self.read_pool)
         .await
         .map_err(map_sqlx_error)?;
         row.as_ref().map(map_role_group_row).transpose()
@@ -163,7 +164,7 @@ impl RoleGroupRepo for SqliteRoleGroupRepo {
             role_group_cols!(),
             " FROM role_groups WHERE is_guest = 1"
         ))
-        .fetch_optional(&self.pool)
+        .fetch_optional(&self.read_pool)
         .await
         .map_err(map_sqlx_error)?;
         row.as_ref().map(map_role_group_row).transpose()
@@ -175,7 +176,7 @@ impl RoleGroupRepo for SqliteRoleGroupRepo {
             role_group_cols!(),
             " FROM role_groups WHERE is_default_user = 1"
         ))
-        .fetch_optional(&self.pool)
+        .fetch_optional(&self.read_pool)
         .await
         .map_err(map_sqlx_error)?;
         row.as_ref().map(map_role_group_row).transpose()
@@ -187,7 +188,7 @@ impl RoleGroupRepo for SqliteRoleGroupRepo {
             role_group_cols!(),
             " FROM role_groups ORDER BY id ASC"
         ))
-        .fetch_all(&self.pool)
+        .fetch_all(&self.read_pool)
         .await
         .map_err(map_sqlx_error)?;
         rows.iter().map(map_role_group_row).collect()
@@ -221,7 +222,7 @@ impl RoleGroupRepo for SqliteRoleGroupRepo {
         .bind(save_quality)
         .bind(input.now_ms)
         .bind(input.now_ms)
-        .fetch_one(&self.pool)
+        .fetch_one(&self.write_pool)
         .await
         .map_err(map_sqlx_error)?;
         map_role_group_row(&row)
@@ -233,7 +234,7 @@ impl RoleGroupRepo for SqliteRoleGroupRepo {
         patch: UpdateRoleGroup,
         now_ms: TimestampMs,
     ) -> Result<Option<RoleGroup>, CoreError> {
-        let mut tx = begin_immediate(&self.pool).await?;
+        let mut tx = begin_immediate(&self.write_pool).await?;
         let existing_row = sqlx::query(concat!(
             "SELECT ",
             role_group_cols!(),
@@ -301,7 +302,7 @@ impl RoleGroupRepo for SqliteRoleGroupRepo {
         }
         let result = sqlx::query("DELETE FROM role_groups WHERE id = ?")
             .bind(id)
-            .execute(&self.pool)
+            .execute(&self.write_pool)
             .await
             .map_err(map_delete_error)?;
         Ok(result.rows_affected() > 0)
@@ -323,7 +324,7 @@ impl RoleGroupRepo for SqliteRoleGroupRepo {
             ORDER BY gs.priority ASC, gs.strategy_id ASC",
         )
         .bind(group_id)
-        .fetch_all(&self.pool)
+        .fetch_all(&self.read_pool)
         .await
         .map_err(map_sqlx_error)?;
 
@@ -344,7 +345,7 @@ impl RoleGroupRepo for SqliteRoleGroupRepo {
             ORDER BY priority ASC, strategy_id ASC",
         )
         .bind(group_id)
-        .fetch_all(&self.pool)
+        .fetch_all(&self.read_pool)
         .await
         .map_err(map_sqlx_error)?;
 
@@ -364,7 +365,7 @@ impl RoleGroupRepo for SqliteRoleGroupRepo {
         group_id: i64,
         bindings: &[(i64, i32)],
     ) -> Result<(), CoreError> {
-        let mut tx = begin_immediate(&self.pool).await?;
+        let mut tx = begin_immediate(&self.write_pool).await?;
         let exists: Option<i64> = sqlx::query_scalar("SELECT id FROM role_groups WHERE id = ?")
             .bind(group_id)
             .fetch_optional(&mut *tx)
@@ -410,7 +411,7 @@ impl RoleGroupRepo for SqliteRoleGroupRepo {
         )
         .bind(group_id)
         .bind(strategy_id)
-        .fetch_optional(&self.pool)
+        .fetch_optional(&self.read_pool)
         .await
         .map_err(map_sqlx_error)?;
         Ok(found.is_some())
@@ -422,12 +423,13 @@ impl RoleGroupRepo for SqliteRoleGroupRepo {
 // ---------------------------------------------------------------------------
 
 pub(crate) struct SqliteUserRepo {
-    pool: SqlitePool,
+    read_pool: SqlitePool,
+    write_pool: SqlitePool,
 }
 
 impl SqliteUserRepo {
-    pub(crate) fn new(pool: SqlitePool) -> Self {
-        Self { pool }
+    pub(crate) fn new(read_pool: SqlitePool, write_pool: SqlitePool) -> Self {
+        Self { read_pool, write_pool }
     }
 }
 
@@ -436,7 +438,7 @@ impl UserRepo for SqliteUserRepo {
     async fn find_by_id(&self, id: i64) -> Result<Option<User>, CoreError> {
         let row = sqlx::query(concat!("SELECT ", user_cols!(), " FROM users WHERE id = ?"))
             .bind(id)
-            .fetch_optional(&self.pool)
+            .fetch_optional(&self.read_pool)
             .await
             .map_err(map_sqlx_error)?;
         row.as_ref().map(map_user_row).transpose()
@@ -449,7 +451,7 @@ impl UserRepo for SqliteUserRepo {
             " FROM users WHERE username = ?"
         ))
         .bind(username)
-        .fetch_optional(&self.pool)
+        .fetch_optional(&self.read_pool)
         .await
         .map_err(map_sqlx_error)?;
         row.as_ref().map(map_user_row).transpose()
@@ -462,7 +464,7 @@ impl UserRepo for SqliteUserRepo {
             " FROM users WHERE email = ?"
         ))
         .bind(email)
-        .fetch_optional(&self.pool)
+        .fetch_optional(&self.read_pool)
         .await
         .map_err(map_sqlx_error)?;
         row.as_ref().map(map_user_row).transpose()
@@ -470,7 +472,7 @@ impl UserRepo for SqliteUserRepo {
 
     async fn count_admins(&self) -> Result<i64, CoreError> {
         sqlx::query_scalar("SELECT COUNT(*) FROM users WHERE role = 'admin'")
-            .fetch_one(&self.pool)
+            .fetch_one(&self.read_pool)
             .await
             .map_err(map_sqlx_error)
     }
@@ -478,7 +480,7 @@ impl UserRepo for SqliteUserRepo {
     async fn list(&self, pagination: Pagination) -> Result<Page<User>, CoreError> {
         let (limit, offset) = clamp_pagination(pagination.limit, pagination.offset);
         let total: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users")
-            .fetch_one(&self.pool)
+            .fetch_one(&self.read_pool)
             .await
             .map_err(map_sqlx_error)?;
 
@@ -489,7 +491,7 @@ impl UserRepo for SqliteUserRepo {
         ))
         .bind(limit)
         .bind(offset)
-        .fetch_all(&self.pool)
+        .fetch_all(&self.read_pool)
         .await
         .map_err(map_sqlx_error)?;
         let items = rows
@@ -515,7 +517,7 @@ impl UserRepo for SqliteUserRepo {
         .bind(input.status.as_str())
         .bind(input.now_ms)
         .bind(input.now_ms)
-        .fetch_one(&self.pool)
+        .fetch_one(&self.write_pool)
         .await
         .map_err(map_sqlx_error)?;
         map_user_row(&row)
@@ -527,7 +529,7 @@ impl UserRepo for SqliteUserRepo {
         patch: UpdateUser,
         now_ms: TimestampMs,
     ) -> Result<Option<User>, CoreError> {
-        let mut tx = begin_immediate(&self.pool).await?;
+        let mut tx = begin_immediate(&self.write_pool).await?;
         let existing_row = sqlx::query(concat!("SELECT ", user_cols!(), " FROM users WHERE id = ?"))
             .bind(id)
             .fetch_optional(&mut *tx)
@@ -571,7 +573,7 @@ impl UserRepo for SqliteUserRepo {
         password_hash: &str,
         now_ms: TimestampMs,
     ) -> Result<u64, CoreError> {
-        let mut tx = begin_immediate(&self.pool).await?;
+        let mut tx = begin_immediate(&self.write_pool).await?;
         let updated = sqlx::query("UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?")
             .bind(password_hash)
             .bind(now_ms)
@@ -596,7 +598,7 @@ impl UserRepo for SqliteUserRepo {
         user_id: i64,
         now_ms: TimestampMs,
     ) -> Result<u64, CoreError> {
-        let mut tx = begin_immediate(&self.pool).await?;
+        let mut tx = begin_immediate(&self.write_pool).await?;
         let updated = sqlx::query("UPDATE users SET status = 'disabled', updated_at = ? WHERE id = ?")
             .bind(now_ms)
             .bind(user_id)
@@ -621,12 +623,13 @@ impl UserRepo for SqliteUserRepo {
 // ---------------------------------------------------------------------------
 
 pub(crate) struct SqliteSessionRepo {
-    pool: SqlitePool,
+    read_pool: SqlitePool,
+    write_pool: SqlitePool,
 }
 
 impl SqliteSessionRepo {
-    pub(crate) fn new(pool: SqlitePool) -> Self {
-        Self { pool }
+    pub(crate) fn new(read_pool: SqlitePool, write_pool: SqlitePool) -> Self {
+        Self { read_pool, write_pool }
     }
 }
 
@@ -646,7 +649,7 @@ impl SessionRepo for SqliteSessionRepo {
         .bind(input.expires_at)
         .bind(input.now_ms)
         .bind(input.now_ms)
-        .fetch_one(&self.pool)
+        .fetch_one(&self.write_pool)
         .await
         .map_err(map_sqlx_error)?;
         map_session_row(&row)
@@ -659,7 +662,7 @@ impl SessionRepo for SqliteSessionRepo {
             " FROM sessions WHERE token_hash = ?"
         ))
         .bind(token_hash)
-        .fetch_optional(&self.pool)
+        .fetch_optional(&self.read_pool)
         .await
         .map_err(map_sqlx_error)?;
         row.as_ref().map(map_session_row).transpose()
@@ -669,7 +672,7 @@ impl SessionRepo for SqliteSessionRepo {
         let res = sqlx::query("UPDATE sessions SET last_seen_at = ? WHERE id = ?")
             .bind(last_seen_at)
             .bind(id)
-            .execute(&self.pool)
+            .execute(&self.write_pool)
             .await
             .map_err(map_sqlx_error)?;
         Ok(res.rows_affected() > 0)
@@ -678,7 +681,7 @@ impl SessionRepo for SqliteSessionRepo {
     async fn delete_by_id(&self, id: i64) -> Result<bool, CoreError> {
         let res = sqlx::query("DELETE FROM sessions WHERE id = ?")
             .bind(id)
-            .execute(&self.pool)
+            .execute(&self.write_pool)
             .await
             .map_err(map_sqlx_error)?;
         Ok(res.rows_affected() > 0)
@@ -687,7 +690,7 @@ impl SessionRepo for SqliteSessionRepo {
     async fn delete_by_token_hash(&self, token_hash: &str) -> Result<bool, CoreError> {
         let res = sqlx::query("DELETE FROM sessions WHERE token_hash = ?")
             .bind(token_hash)
-            .execute(&self.pool)
+            .execute(&self.write_pool)
             .await
             .map_err(map_sqlx_error)?;
         Ok(res.rows_affected() > 0)
@@ -696,7 +699,7 @@ impl SessionRepo for SqliteSessionRepo {
     async fn delete_all_for_user(&self, user_id: i64) -> Result<u64, CoreError> {
         let res = sqlx::query("DELETE FROM sessions WHERE user_id = ?")
             .bind(user_id)
-            .execute(&self.pool)
+            .execute(&self.write_pool)
             .await
             .map_err(map_sqlx_error)?;
         Ok(res.rows_affected())
@@ -705,7 +708,7 @@ impl SessionRepo for SqliteSessionRepo {
     async fn purge_expired(&self, now_ms: TimestampMs) -> Result<u64, CoreError> {
         let res = sqlx::query("DELETE FROM sessions WHERE expires_at <= ?")
             .bind(now_ms)
-            .execute(&self.pool)
+            .execute(&self.write_pool)
             .await
             .map_err(map_sqlx_error)?;
         Ok(res.rows_affected())
@@ -717,12 +720,13 @@ impl SessionRepo for SqliteSessionRepo {
 // ---------------------------------------------------------------------------
 
 pub(crate) struct SqliteApiTokenRepo {
-    pool: SqlitePool,
+    read_pool: SqlitePool,
+    write_pool: SqlitePool,
 }
 
 impl SqliteApiTokenRepo {
-    pub(crate) fn new(pool: SqlitePool) -> Self {
-        Self { pool }
+    pub(crate) fn new(read_pool: SqlitePool, write_pool: SqlitePool) -> Self {
+        Self { read_pool, write_pool }
     }
 }
 
@@ -744,7 +748,7 @@ impl ApiTokenRepo for SqliteApiTokenRepo {
         .bind(&scopes_json)
         .bind(input.expires_at)
         .bind(input.now_ms)
-        .fetch_one(&self.pool)
+        .fetch_one(&self.write_pool)
         .await
         .map_err(map_sqlx_error)?;
         map_api_token_row(&row)
@@ -757,7 +761,7 @@ impl ApiTokenRepo for SqliteApiTokenRepo {
             " FROM api_tokens WHERE id = ?"
         ))
         .bind(id)
-        .fetch_optional(&self.pool)
+        .fetch_optional(&self.read_pool)
         .await
         .map_err(map_sqlx_error)?;
         row.as_ref().map(map_api_token_row).transpose()
@@ -770,7 +774,7 @@ impl ApiTokenRepo for SqliteApiTokenRepo {
             " FROM api_tokens WHERE token_hash = ?"
         ))
         .bind(token_hash)
-        .fetch_optional(&self.pool)
+        .fetch_optional(&self.read_pool)
         .await
         .map_err(map_sqlx_error)?;
         row.as_ref().map(map_api_token_row).transpose()
@@ -783,7 +787,7 @@ impl ApiTokenRepo for SqliteApiTokenRepo {
             " FROM api_tokens WHERE user_id = ? ORDER BY created_at DESC, id DESC"
         ))
         .bind(user_id)
-        .fetch_all(&self.pool)
+        .fetch_all(&self.read_pool)
         .await
         .map_err(map_sqlx_error)?;
         rows.iter().map(map_api_token_row).collect()
@@ -793,7 +797,7 @@ impl ApiTokenRepo for SqliteApiTokenRepo {
         let res = sqlx::query("UPDATE api_tokens SET last_used_at = ? WHERE id = ?")
             .bind(now_ms)
             .bind(id)
-            .execute(&self.pool)
+            .execute(&self.write_pool)
             .await
             .map_err(map_sqlx_error)?;
         Ok(res.rows_affected() > 0)
@@ -814,7 +818,7 @@ impl ApiTokenRepo for SqliteApiTokenRepo {
                 .bind(now_ms)
                 .bind(id)
                 .bind(user_id)
-                .execute(&self.pool)
+                .execute(&self.write_pool)
                 .await
             }
             None => {
@@ -824,7 +828,7 @@ impl ApiTokenRepo for SqliteApiTokenRepo {
                 )
                 .bind(now_ms)
                 .bind(id)
-                .execute(&self.pool)
+                .execute(&self.write_pool)
                 .await
             }
         }

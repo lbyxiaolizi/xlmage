@@ -131,21 +131,17 @@ struct Inner {
     ops_since_sweep: usize,
 }
 
-/// Thread-safe sliding-window rate limiter with bounded memory.
-pub struct RateLimiter {
+const NUM_SHARDS: usize = 64;
+
+#[repr(align(64))]
+struct PaddedShard {
     max_keys: usize,
     sweep_interval: usize,
     inner: Mutex<Inner>,
 }
 
-impl Default for RateLimiter {
-    fn default() -> Self {
-        Self::new(DEFAULT_RATE_LIMIT_MAX_KEYS)
-    }
-}
-
-impl RateLimiter {
-    pub fn new(max_keys: usize) -> Self {
+impl PaddedShard {
+    fn new(max_keys: usize) -> Self {
         let max_keys = max_keys.max(1);
         Self {
             max_keys,
@@ -157,13 +153,7 @@ impl RateLimiter {
         }
     }
 
-    /// Checks and consumes 1 token for `key` against `quota` using `Instant::now()`.
-    pub fn check(&self, key: &str, quota: RateLimitQuota) -> RateLimitDecision {
-        self.check_at(key, quota, Instant::now())
-    }
-
-    /// Deterministic variant accepting an explicit monotonic `Instant` (used in tests).
-    pub fn check_at(&self, key: &str, quota: RateLimitQuota, now: Instant) -> RateLimitDecision {
+    fn check_at(&self, key: &str, quota: RateLimitQuota, now: Instant) -> RateLimitDecision {
         let mut inner = self
             .inner
             .lock()
@@ -175,25 +165,30 @@ impl RateLimiter {
             inner.ops_since_sweep = 0;
         }
 
-        if !inner.entries.contains_key(key) && inner.entries.len() >= self.max_keys {
-            inner.entries.retain(|_, entry| !entry.is_idle(now));
+        // Fast zero-allocation lookup when key already exists.
+        let entry = if let Some(entry) = inner.entries.get_mut(key) {
+            entry
+        } else {
             if inner.entries.len() >= self.max_keys {
-                // Evict the oldest tracked key so memory stays strictly bounded.
-                if let Some(oldest_key) = inner
-                    .entries
-                    .iter()
-                    .min_by_key(|(_, entry)| entry.last_seen)
-                    .map(|(k, _)| k.clone())
-                {
-                    inner.entries.remove(&oldest_key);
+                inner.entries.retain(|_, entry| !entry.is_idle(now));
+                if inner.entries.len() >= self.max_keys {
+                    // Evict the oldest tracked key so memory stays strictly bounded.
+                    if let Some(oldest_key) = inner
+                        .entries
+                        .iter()
+                        .min_by_key(|(_, entry)| entry.last_seen)
+                        .map(|(k, _)| k.clone())
+                    {
+                        inner.entries.remove(&oldest_key);
+                    }
                 }
             }
-        }
+            inner
+                .entries
+                .entry(key.to_string())
+                .or_insert_with(|| Entry::new(now))
+        };
 
-        let entry = inner
-            .entries
-            .entry(key.to_string())
-            .or_insert_with(|| Entry::new(now));
         entry.advance_all(now);
         entry.last_seen = now;
 
@@ -223,11 +218,108 @@ impl RateLimiter {
         RateLimitDecision::Allowed
     }
 
-    pub fn tracked_keys(&self) -> usize {
+    fn tracked_keys(&self) -> usize {
         self.inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .entries
             .len()
+    }
+}
+
+fn fnv1a64(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    hash
+}
+
+/// Thread-safe, cache-line-sharded sliding-window rate limiter with bounded memory.
+pub struct RateLimiter {
+    shards: Vec<PaddedShard>,
+}
+
+impl Default for RateLimiter {
+    fn default() -> Self {
+        Self::new(DEFAULT_RATE_LIMIT_MAX_KEYS)
+    }
+}
+
+impl RateLimiter {
+    pub fn new(max_keys: usize) -> Self {
+        let max_keys = max_keys.max(1);
+        if max_keys < NUM_SHARDS {
+            return Self {
+                shards: vec![PaddedShard::new(max_keys)],
+            };
+        }
+
+        let base = max_keys / NUM_SHARDS;
+        let rem = max_keys % NUM_SHARDS;
+        let shards = (0..NUM_SHARDS)
+            .map(|idx| PaddedShard::new(base + usize::from(idx < rem)))
+            .collect();
+        Self { shards }
+    }
+
+    fn shard_for(&self, key: &str) -> &PaddedShard {
+        if self.shards.len() == 1 {
+            return &self.shards[0];
+        }
+        let idx = (fnv1a64(key.as_bytes()) as usize) % self.shards.len();
+        &self.shards[idx]
+    }
+
+    /// Checks and consumes 1 token for `key` against `quota` using `Instant::now()`.
+    pub fn check(&self, key: &str, quota: RateLimitQuota) -> RateLimitDecision {
+        self.check_at(key, quota, Instant::now())
+    }
+
+    /// Deterministic variant accepting an explicit monotonic `Instant` (used in tests).
+    pub fn check_at(&self, key: &str, quota: RateLimitQuota, now: Instant) -> RateLimitDecision {
+        self.shard_for(key).check_at(key, quota, now)
+    }
+
+    pub fn tracked_keys(&self) -> usize {
+        self.shards.iter().map(PaddedShard::tracked_keys).sum()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    #[test]
+    fn sharded_rate_limiter_enforces_quotas_under_concurrent_access() {
+        let limiter = Arc::new(RateLimiter::new(1024));
+        let quota = RateLimitQuota {
+            per_minute: 50,
+            per_hour: 500,
+            per_day: 5_000,
+        };
+        let now = Instant::now();
+        let mut handles = Vec::new();
+        for t in 0..8 {
+            let l = Arc::clone(&limiter);
+            handles.push(std::thread::spawn(move || {
+                let mut allowed = 0;
+                for i in 0..100 {
+                    let key = format!("shared-key-{}", i % 2);
+                    if l.check_at(&key, quota, now) == RateLimitDecision::Allowed {
+                        allowed += 1;
+                    }
+                    let uniq = format!("t{t}-k{i}");
+                    assert_eq!(l.check_at(&uniq, quota, now), RateLimitDecision::Allowed);
+                }
+                allowed
+            }));
+        }
+        let total_shared_allowed: usize = handles.into_iter().map(|h| h.join().unwrap()).sum();
+        // 2 shared keys x per_minute=50 -> strictly 100 allowed total across all 8 threads!
+        assert_eq!(total_shared_allowed, 100);
+        assert!(limiter.tracked_keys() <= 1024);
     }
 }

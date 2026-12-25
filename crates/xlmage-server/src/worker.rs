@@ -9,11 +9,11 @@
 use std::time::Duration;
 
 use bytes::Bytes;
-use tokio::task::JoinHandle;
+use tokio::task::{JoinHandle, JoinSet};
 use xlmage_core::security::generate_object_uuid;
 use xlmage_core::{
-    ByteStream, CoreError, Job, JobPayload, NewImageVariant, PutObjectRequest,
-    compute_job_backoff_ms, now_utc_ms,
+    ByteStream, CoreError, DeleteImageOutcome, Job, JobPayload, NewImageVariant, PutObjectRequest,
+    VariantSpec, compute_job_backoff_ms, now_utc_ms,
 };
 use xlmage_shared::{StorageObjectState, VariantKey, is_svg_mime};
 
@@ -95,6 +95,7 @@ async fn run_job_worker_loop(state: AppState, worker_id: String) {
         if claimed.is_empty() {
             tokio::select! {
                 _ = state.shutdown.cancelled() => break,
+                _ = state.job_notify.notified() => continue,
                 _ = tokio::time::sleep(IDLE_POLL_INTERVAL) => continue,
             }
         }
@@ -158,27 +159,32 @@ pub async fn handle_generate_variants(state: &AppState, object_id: i64) -> Resul
     })?;
 
     let original_bytes = collect_stream(backend.get_stream(&obj.object_key).await?).await?;
-    let specs = [
-        (VariantKey::Thumb, state.config.media.thumb_max_px, 80_u8),
-        (VariantKey::Medium, state.config.media.medium_max_px, 82_u8),
+    let specs = vec![
+        VariantSpec {
+            variant_key: VariantKey::Medium,
+            max_px: state.config.media.medium_max_px,
+            quality: 82,
+        },
+        VariantSpec {
+            variant_key: VariantKey::Thumb,
+            max_px: state.config.media.thumb_max_px,
+            quality: 80,
+        },
     ];
 
-    for (variant_key, max_px, quality) in specs {
-        let generated = state
-            .media
-            .generate_variant(
-                original_bytes.clone(),
-                variant_key,
-                max_px,
-                quality,
-                &state.media_limits,
-            )
-            .await?;
+    let generated_variants = state
+        .media
+        .generate_variants_batch(original_bytes, specs, &state.media_limits)
+        .await?;
 
+    // Upload all generated variants concurrently to object storage.
+    let mut prepared = Vec::with_capacity(generated_variants.len());
+    let mut join_set = JoinSet::new();
+    for generated in generated_variants {
         let variant_object_key = format!(
             "variants/{}/{}.{}",
             generate_object_uuid(),
-            variant_key.as_str(),
+            generated.variant_key.as_str(),
             generated.ext
         );
         let req = PutObjectRequest {
@@ -187,40 +193,82 @@ pub async fn handle_generate_variants(state: &AppState, object_id: i64) -> Resul
             cache_control: Some("public, max-age=31536000, immutable".to_string()),
             content_length: Some(generated.bytes.len() as u64),
         };
-        backend.put_bytes(req, generated.bytes.clone()).await?;
+        let bytes = generated.bytes.clone();
+        let backend_c = backend.clone();
+        join_set.spawn(async move {
+            backend_c.put_bytes(req, bytes).await?;
+            Ok::<_, CoreError>(())
+        });
+        prepared.push((variant_object_key, generated));
+    }
 
-        // Guard against race where object was marked deleting while resizing ran.
-        let still_active = state
-            .repos
-            .storage_objects
-            .find_by_id(object_id)
-            .await?
-            .is_some_and(|fresh| fresh.state == StorageObjectState::Active);
-        if !still_active {
-            let _ = backend.delete(&variant_object_key).await;
-            return Ok(());
+    let mut upload_err: Option<CoreError> = None;
+    while let Some(res) = join_set.join_next().await {
+        match res {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) if upload_err.is_none() => upload_err = Some(err),
+            Err(join_err) if upload_err.is_none() => {
+                upload_err = Some(CoreError::Internal(format!(
+                    "variant upload task failed: {join_err}"
+                )));
+            }
+            _ => {}
         }
+    }
+    if let Some(err) = upload_err {
+        for (key, _) in &prepared {
+            let _ = backend.delete(key).await;
+        }
+        return Err(err);
+    }
 
+    // Guard against race where object was marked deleting while resizing/uploading ran.
+    let still_active = state
+        .repos
+        .storage_objects
+        .find_by_id(object_id)
+        .await?
+        .is_some_and(|fresh| fresh.state == StorageObjectState::Active);
+    if !still_active {
+        for (key, _) in &prepared {
+            let _ = backend.delete(key).await;
+        }
+        return Ok(());
+    }
+
+    for (idx, (variant_object_key, generated)) in prepared.iter().enumerate() {
         let new_var = NewImageVariant {
             object_id,
-            variant_key,
+            variant_key: generated.variant_key,
             object_key: variant_object_key.clone(),
-            mime: generated.mime,
+            mime: generated.mime.clone(),
             width: generated.width as i32,
             height: generated.height as i32,
             size_bytes: generated.bytes.len() as i64,
             now_ms: now_utc_ms(),
         };
-        if let Err(err) = state.repos.image_variants.upsert(new_var).await {
-            let _ = backend.delete(&variant_object_key).await;
-            return Err(err);
+        match state.repos.image_variants.upsert(new_var).await {
+            Ok(persisted) => {
+                state
+                    .caches
+                    .variant_meta
+                    .insert((object_id, generated.variant_key), persisted)
+                    .await;
+            }
+            Err(err) => {
+                for (cleanup_key, _) in &prepared[idx..] {
+                    let _ = backend.delete(cleanup_key).await;
+                }
+                return Err(err);
+            }
         }
     }
 
     Ok(())
 }
 
-/// Processes `delete_object`: idempotently deletes variants then original, then marks `deleted`.
+/// Processes `delete_object`: idempotently deletes variants then original, invalidates caches,
+/// and marks `deleted`.
 pub async fn handle_delete_object(state: &AppState, object_id: i64) -> Result<(), CoreError> {
     let Some(obj) = state.repos.storage_objects.find_by_id(object_id).await? else {
         return Ok(());
@@ -233,8 +281,18 @@ pub async fn handle_delete_object(state: &AppState, object_id: i64) -> Result<()
         CoreError::Storage(format!("storage strategy {} not loaded", obj.strategy_id))
     })?;
 
+    state.caches.invalidate_object_variants(object_id).await;
+    state
+        .caches
+        .invalidate_media_bytes(obj.strategy_id, &obj.object_key)
+        .await;
+
     let variants = state.repos.image_variants.list_by_object(object_id).await?;
     for v in variants {
+        state
+            .caches
+            .invalidate_media_bytes(obj.strategy_id, &v.object_key)
+            .await;
         backend.delete(&v.object_key).await?;
     }
     backend.delete(&obj.object_key).await?;
@@ -283,12 +341,24 @@ pub async fn run_ttl_sweep_once(state: &AppState) -> Result<usize, CoreError> {
     }
 
     let cleanup_ids = state.repos.images.list_expired_for_cleanup(100).await?;
+    let mut woke_delete = false;
     for id in &cleanup_ids {
-        let _ = state
+        if let DeleteImageOutcome::Deleted {
+            object_id,
+            object_marked_deleting: true,
+            ..
+        } = state
             .repos
             .images
             .soft_delete_and_release_object(*id, None, now_ms)
-            .await?;
+            .await?
+        {
+            state.caches.invalidate_object_variants(object_id).await;
+            woke_delete = true;
+        }
+    }
+    if woke_delete {
+        state.job_notify.notify_one();
     }
 
     let _ = state.repos.sessions.purge_expired(now_ms).await;

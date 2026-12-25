@@ -80,6 +80,22 @@ pub struct GeneratedVariant {
     pub height: u32,
 }
 
+/// Target specification for generating a resized image variant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VariantSpec {
+    pub variant_key: VariantKey,
+    pub max_px: u32,
+    pub quality: u8,
+}
+
+/// Precomputed content digests from streaming upload ingestion so passthrough paths avoid
+/// scanning the payload twice.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrecomputedHashes {
+    pub blake3: String,
+    pub sha256: String,
+}
+
 /// Abstraction over image magic sniffing, animation detection, header validation,
 /// EXIF orientation normalization + stripping, resizing, and WebP encoding.
 #[async_trait]
@@ -99,6 +115,18 @@ pub trait MediaProcessor: Send + Sync {
         opts: ProcessImageOptions,
     ) -> Result<ProcessedImage, CoreError>;
 
+    /// Like `process_upload`, but accepts precomputed digests that are reused whenever
+    /// normalization leaves `input` unmodified (`modified == false`).
+    async fn process_upload_with_hashes(
+        &self,
+        input: Bytes,
+        opts: ProcessImageOptions,
+        precomputed: Option<PrecomputedHashes>,
+    ) -> Result<ProcessedImage, CoreError> {
+        let _ = precomputed;
+        self.process_upload(input, opts).await
+    }
+
     /// Generates a resized derivative (`thumb` / `medium`) respecting `limits` and `max_px`.
     async fn generate_variant(
         &self,
@@ -108,4 +136,28 @@ pub trait MediaProcessor: Send + Sync {
         quality: u8,
         limits: &MediaLimits,
     ) -> Result<GeneratedVariant, CoreError>;
+
+    /// Generates multiple resized derivatives from a single source decode (descending `max_px`
+    /// cascade by default).
+    async fn generate_variants_batch(
+        &self,
+        input: Bytes,
+        specs: Vec<VariantSpec>,
+        limits: &MediaLimits,
+    ) -> Result<Vec<GeneratedVariant>, CoreError> {
+        let mut out = Vec::with_capacity(specs.len());
+        for spec in specs {
+            out.push(
+                self.generate_variant(
+                    input.clone(),
+                    spec.variant_key,
+                    spec.max_px,
+                    spec.quality,
+                    limits,
+                )
+                .await?,
+            );
+        }
+        Ok(out)
+    }
 }

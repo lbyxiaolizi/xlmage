@@ -372,6 +372,18 @@ pub async fn update_image(
         .list_by_object(item.object.id)
         .await
         .unwrap_or_default();
+    if updated.visibility != ImageVisibility::Public {
+        state
+            .caches
+            .invalidate_media_bytes(item.object.strategy_id, &item.object.object_key)
+            .await;
+        for v in &variants {
+            state
+                .caches
+                .invalidate_media_bytes(item.object.strategy_id, &v.object_key)
+                .await;
+        }
+    }
     match to_image_detail_dto(
         &state.config.server.public_base_url,
         strategy.as_ref(),
@@ -439,10 +451,15 @@ pub async fn delete_image(
         .await
     {
         Ok(DeleteImageOutcome::Deleted {
+            object_id,
             object_marked_deleting,
             ..
         }) => {
             state.caches.invalidate_public_meta(short_id.as_str()).await;
+            if object_marked_deleting {
+                state.caches.invalidate_object_variants(object_id).await;
+                state.job_notify.notify_one();
+            }
             state
                 .record_audit(
                     Some(auth.user.id),
@@ -608,6 +625,7 @@ async fn execute_delete_by_token(
         .await?
     {
         DeleteImageOutcome::Deleted {
+            object_id,
             object_marked_deleting,
             ..
         } => {
@@ -615,6 +633,10 @@ async fn execute_delete_by_token(
                 .caches
                 .invalidate_public_meta(img.short_id.as_str())
                 .await;
+            if object_marked_deleting {
+                state.caches.invalidate_object_variants(object_id).await;
+                state.job_notify.notify_one();
+            }
             state
                 .record_audit(
                     img.owner_id,

@@ -3,21 +3,23 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
+use axum::http::HeaderValue;
+use bytes::Bytes;
 use moka::future::Cache;
-use tokio::sync::{RwLock, Semaphore, watch};
+use tokio::sync::{Notify, RwLock, Semaphore, watch};
 use xlmage_core::config::AppConfig;
 use xlmage_core::repo::{Database, Repositories};
 use xlmage_core::security::{KeyContext, SecretBox, TrustedProxies, constant_time_eq, generate_opaque_token, sha256_hex};
 use xlmage_core::{
-    ApiToken, CoreError, ImageWithObject, MediaLimits, MediaProcessor, RateLimiter, RoleGroup,
-    Session, StorageRegistry, TimestampMs, User, now_utc_ms,
+    ApiToken, CoreError, ImageVariant, ImageWithObject, MediaLimits, MediaProcessor, RateLimiter,
+    RoleGroup, Session, StorageRegistry, TimestampMs, User, now_utc_ms,
 };
 use xlmage_db::DatabaseHandle;
 use xlmage_media::DefaultMediaProcessor;
-use xlmage_shared::{StorageDriverConfig, SystemSettings};
+use xlmage_shared::{StorageDriverConfig, SystemSettings, VariantKey};
 use xlmage_storage::{BackendOptions, OpenDalStorageRegistry, StrategyConfigLoader, StrategyEntry};
 
 use crate::storage_http::ReqwestHttpTransport;
@@ -36,6 +38,9 @@ pub const SHARE_COOKIE_TTL_MS: i64 = 24 * 3_600 * 1_000;
 
 /// Settings key for persisted [`SystemSettings`] JSON inside the `settings` table.
 pub const SYSTEM_SETTINGS_KEY: &str = "system";
+
+/// Maximum object size (512 KiB) eligible for the hot in-memory media byte cache.
+pub const MEDIA_RAM_CACHE_MAX_BYTES: u64 = 512 * 1024;
 
 /// Lightweight cooperative shutdown token (avoids adding `tokio-util` outside workspace deps).
 #[derive(Clone, Debug)]
@@ -98,6 +103,17 @@ pub struct CachedApiToken {
     pub user_epoch: u64,
 }
 
+/// Cached rendered SPA `index.html` shell after escaping & injecting site metadata.
+#[derive(Clone, Debug)]
+pub struct CachedIndexHtml {
+    pub raw: Bytes,
+    pub gzip: Option<Bytes>,
+    pub etag_raw: HeaderValue,
+    pub etag_raw_str: String,
+    pub etag_gz: Option<(HeaderValue, String)>,
+    pub cached_at: Instant,
+}
+
 /// In-memory `moka` cache bundle with exact per-user / per-key invalidation.
 pub struct CacheBundle {
     pub sessions: Cache<String, CachedSession>,
@@ -106,6 +122,11 @@ pub struct CacheBundle {
     pub role_groups: Cache<i64, RoleGroup>,
     /// Only stores metadata for `active` + `public` images; never caches authorized bodies.
     pub public_meta: Cache<String, ImageWithObject>,
+    /// Ready variant metadata keyed by `(object_id, variant_key)`.
+    pub variant_meta: Cache<(i64, VariantKey), ImageVariant>,
+    /// Weight-bounded RAM byte cache exclusively for hot `public`, non-fallback objects `<= 512 KiB`.
+    pub media_bytes: Cache<String, Bytes>,
+    pub rendered_index: RwLock<Option<CachedIndexHtml>>,
     user_epochs: Mutex<HashMap<i64, u64>>,
     user_sessions: Mutex<HashMap<i64, HashSet<String>>>,
     user_tokens: Mutex<HashMap<i64, HashSet<String>>>,
@@ -117,7 +138,8 @@ impl CacheBundle {
         let budget = memory_max_bytes.max(1024 * 1024);
         let session_cap = (budget / 8 / 512).clamp(256, 20_000);
         let token_cap = (budget / 8 / 512).clamp(256, 20_000);
-        let meta_cap = (budget / 2 / 1024).clamp(512, 50_000);
+        let meta_cap = (budget / 4 / 1024).clamp(512, 50_000);
+        let bytes_budget = (budget / 2).max(512 * 1024);
 
         Self {
             sessions: Cache::builder()
@@ -140,10 +162,26 @@ impl CacheBundle {
                 .max_capacity(meta_cap)
                 .time_to_live(Duration::from_secs(120))
                 .build(),
+            variant_meta: Cache::builder()
+                .max_capacity(meta_cap)
+                .time_to_live(Duration::from_secs(120))
+                .build(),
+            media_bytes: Cache::builder()
+                .max_capacity(bytes_budget)
+                .weigher(|_key: &String, val: &Bytes| {
+                    val.len().clamp(1, u32::MAX as usize) as u32
+                })
+                .time_to_live(Duration::from_secs(120))
+                .build(),
+            rendered_index: RwLock::new(None),
             user_epochs: Mutex::new(HashMap::new()),
             user_sessions: Mutex::new(HashMap::new()),
             user_tokens: Mutex::new(HashMap::new()),
         }
+    }
+
+    pub fn media_bytes_key(strategy_id: i64, object_key: &str) -> String {
+        format!("{strategy_id}:{object_key}")
     }
 
     pub fn current_user_epoch(&self, user_id: i64) -> u64 {
@@ -218,6 +256,7 @@ impl CacheBundle {
 
     pub async fn invalidate_settings(&self) {
         self.settings.invalidate(SYSTEM_SETTINGS_KEY).await;
+        *self.rendered_index.write().await = None;
     }
 
     pub async fn invalidate_role_group(&self, group_id: i64) {
@@ -229,6 +268,25 @@ impl CacheBundle {
 
     pub async fn invalidate_public_meta(&self, short_id: &str) {
         self.public_meta.invalidate(short_id).await;
+    }
+
+    pub async fn invalidate_variant_meta(&self, object_id: i64, variant_key: VariantKey) {
+        self.variant_meta.invalidate(&(object_id, variant_key)).await;
+    }
+
+    pub async fn invalidate_object_variants(&self, object_id: i64) {
+        self.variant_meta
+            .invalidate(&(object_id, VariantKey::Thumb))
+            .await;
+        self.variant_meta
+            .invalidate(&(object_id, VariantKey::Medium))
+            .await;
+    }
+
+    pub async fn invalidate_media_bytes(&self, strategy_id: i64, object_key: &str) {
+        self.media_bytes
+            .invalidate(&Self::media_bytes_key(strategy_id, object_key))
+            .await;
     }
 }
 
@@ -364,6 +422,7 @@ pub struct AppState {
     pub trusted_proxies: Arc<TrustedProxies>,
     pub argon2_semaphore: Arc<Semaphore>,
     pub setup: Arc<SetupWizardState>,
+    pub job_notify: Arc<Notify>,
     pub shutdown: CancellationToken,
     group_semaphores: Arc<Mutex<GroupSemaphoreMap>>,
 }
@@ -437,6 +496,7 @@ impl AppState {
             trusted_proxies: Arc::new(trusted_proxies),
             argon2_semaphore: Arc::new(Semaphore::new(DEFAULT_ARGON2_CONCURRENCY)),
             setup,
+            job_notify: Arc::new(Notify::new()),
             shutdown: CancellationToken::new(),
             group_semaphores: Arc::new(Mutex::new(HashMap::new())),
         })

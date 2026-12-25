@@ -4,17 +4,18 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use bytes::Bytes;
+use fast_image_resize::Resizer;
 use sha2::{Digest, Sha256};
 use tokio::sync::Semaphore;
 use xlmage_core::{
     CoreError, DetectedMedia, GeneratedVariant, ImageDimensions, MediaLimits, MediaProcessor,
-    ProcessImageOptions, ProcessedImage,
+    PrecomputedHashes, ProcessImageOptions, ProcessedImage, VariantSpec,
 };
 use xlmage_shared::{SaveFormat, VariantKey};
 
 use crate::codec::{
     decode_with_limits, encode_jpeg, encode_png, encode_webp_lossless, encode_webp_lossy,
-    probe_dimensions_with_mime, resize_image,
+    probe_dimensions_with_mime, resize_image, resize_image_ref,
 };
 use crate::detect::detect_media;
 use crate::exif::{apply_orientation, read_orientation};
@@ -95,6 +96,15 @@ impl MediaProcessor for DefaultMediaProcessor {
         input: Bytes,
         opts: ProcessImageOptions,
     ) -> Result<ProcessedImage, CoreError> {
+        self.process_upload_with_hashes(input, opts, None).await
+    }
+
+    async fn process_upload_with_hashes(
+        &self,
+        input: Bytes,
+        opts: ProcessImageOptions,
+        precomputed: Option<PrecomputedHashes>,
+    ) -> Result<ProcessedImage, CoreError> {
         let permit = self
             .decode_semaphore
             .clone()
@@ -106,7 +116,7 @@ impl MediaProcessor for DefaultMediaProcessor {
 
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            process_upload_blocking(input, opts)
+            process_upload_blocking(input, opts, precomputed)
         })
         .await
         .map_err(|e| CoreError::Internal(format!("media worker task failed: {e}")))?
@@ -143,11 +153,45 @@ impl MediaProcessor for DefaultMediaProcessor {
         .await
         .map_err(|e| CoreError::Internal(format!("media variant worker task failed: {e}")))?
     }
+
+    async fn generate_variants_batch(
+        &self,
+        input: Bytes,
+        specs: Vec<VariantSpec>,
+        limits: &MediaLimits,
+    ) -> Result<Vec<GeneratedVariant>, CoreError> {
+        if specs.is_empty() {
+            return Ok(Vec::new());
+        }
+        if specs.iter().any(|s| s.max_px == 0) {
+            return Err(CoreError::InvalidRequest(
+                "variant max_px must be greater than 0".to_string(),
+            ));
+        }
+
+        let limits = *limits;
+        let permit = self
+            .decode_semaphore
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| {
+                CoreError::ServiceUnavailable("media decode semaphore closed".to_string())
+            })?;
+
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            generate_variants_batch_blocking(input, specs, &limits)
+        })
+        .await
+        .map_err(|e| CoreError::Internal(format!("media variant batch worker task failed: {e}")))?
+    }
 }
 
 fn process_upload_blocking(
     input: Bytes,
     opts: ProcessImageOptions,
+    precomputed: Option<PrecomputedHashes>,
 ) -> Result<ProcessedImage, CoreError> {
     let detected = detect_media(&input)?;
     let dims = probe_dimensions_with_mime(&input, &detected.mime, &opts.limits)?;
@@ -171,6 +215,7 @@ fn process_upload_blocking(
                     dims.width,
                     dims.height,
                     true,
+                    None,
                 ));
             }
         }
@@ -182,6 +227,7 @@ fn process_upload_blocking(
             dims.width,
             dims.height,
             false,
+            precomputed,
         ));
     }
 
@@ -205,6 +251,7 @@ fn process_upload_blocking(
             out_w,
             out_h,
             true,
+            None,
         ));
     }
 
@@ -217,6 +264,7 @@ fn process_upload_blocking(
             dims.width,
             dims.height,
             false,
+            precomputed,
         ));
     }
 
@@ -238,6 +286,7 @@ fn process_upload_blocking(
                 dims.width,
                 dims.height,
                 true,
+                None,
             ));
         }
         return Ok(build_processed_image(
@@ -247,6 +296,7 @@ fn process_upload_blocking(
             dims.width,
             dims.height,
             false,
+            precomputed,
         ));
     }
 
@@ -270,6 +320,7 @@ fn process_upload_blocking(
                 out_w,
                 out_h,
                 true,
+                None,
             ))
         }
         "image/png" => {
@@ -285,6 +336,7 @@ fn process_upload_blocking(
                 out_w,
                 out_h,
                 true,
+                None,
             ))
         }
         "image/webp" => {
@@ -305,6 +357,7 @@ fn process_upload_blocking(
                 out_w,
                 out_h,
                 true,
+                None,
             ))
         }
         _ => Ok(build_processed_image(
@@ -314,6 +367,7 @@ fn process_upload_blocking(
             dims.width,
             dims.height,
             false,
+            precomputed,
         )),
     }
 }
@@ -344,6 +398,43 @@ fn generate_variant_blocking(
     })
 }
 
+fn generate_variants_batch_blocking(
+    input: Bytes,
+    mut specs: Vec<VariantSpec>,
+    limits: &MediaLimits,
+) -> Result<Vec<GeneratedVariant>, CoreError> {
+    let detected = detect_media(&input)?;
+    let orientation = read_orientation(&input);
+    let decoded = decode_with_limits(&input, &detected.mime, limits)?;
+    let icc = decoded.icc_profile;
+    let mut current = apply_orientation(decoded.image, orientation);
+
+    // Cascade largest target -> smaller targets so `decode_with_limits` runs ONCE and smaller
+    // variants (e.g. thumb 400px) downsample from already-shrunk buffers (e.g. medium 1280px).
+    specs.sort_by_key(|a| std::cmp::Reverse(a.max_px));
+
+    let mut resizer = Resizer::new();
+    let mut out = Vec::with_capacity(specs.len());
+    for spec in specs {
+        let longest = current.width().max(current.height());
+        if spec.max_px < longest {
+            current = resize_image_ref(&current, spec.max_px, &mut resizer)?;
+        }
+        let width = current.width();
+        let height = current.height();
+        let encoded = encode_webp_lossy(&current, spec.quality, icc.as_deref(), limits)?;
+        out.push(GeneratedVariant {
+            variant_key: spec.variant_key,
+            bytes: Bytes::from(encoded),
+            mime: "image/webp".to_string(),
+            ext: "webp".to_string(),
+            width,
+            height,
+        });
+    }
+    Ok(out)
+}
+
 fn build_processed_image(
     bytes: Bytes,
     mime: String,
@@ -351,9 +442,12 @@ fn build_processed_image(
     width: u32,
     height: u32,
     modified: bool,
+    precomputed: Option<PrecomputedHashes>,
 ) -> ProcessedImage {
-    let blake3 = compute_blake3_hex(&bytes);
-    let sha256 = compute_sha256_hex(&bytes);
+    let (blake3, sha256) = match (!modified, precomputed) {
+        (true, Some(hashes)) => (hashes.blake3, hashes.sha256),
+        _ => (compute_blake3_hex(&bytes), compute_sha256_hex(&bytes)),
+    };
     ProcessedImage {
         bytes,
         mime,
@@ -380,4 +474,120 @@ pub fn compute_sha256_hex(bytes: &[u8]) -> String {
         let _ = write!(&mut out, "{byte:02x}");
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::DefaultMediaProcessor;
+    use bytes::Bytes;
+    use image::codecs::png::PngEncoder;
+    use image::{DynamicImage, ExtendedColorType, ImageEncoder, Rgb, RgbImage};
+    use xlmage_core::{
+        MediaLimits, MediaProcessor, PrecomputedHashes, ProcessImageOptions, VariantSpec,
+    };
+    use xlmage_shared::{SaveFormat, VariantKey};
+
+    fn make_png(w: u32, h: u32) -> Bytes {
+        let mut img = RgbImage::new(w, h);
+        for (x, y, p) in img.enumerate_pixels_mut() {
+            *p = Rgb([(x % 255) as u8, (y % 255) as u8, ((x + y) % 255) as u8]);
+        }
+        let dyn_img = DynamicImage::ImageRgb8(img);
+        let rgb = dyn_img.as_rgb8().unwrap();
+        let mut out = Vec::new();
+        PngEncoder::new(&mut out)
+            .write_image(rgb.as_raw(), w, h, ExtendedColorType::Rgb8)
+            .unwrap();
+        Bytes::from(out)
+    }
+
+    #[tokio::test]
+    async fn generate_variants_batch_cascades_descending_specs() {
+        let limits = MediaLimits::default();
+        let proc = DefaultMediaProcessor::with_limits(2, limits);
+        let png = make_png(1600, 1000);
+
+        let variants = proc
+            .generate_variants_batch(
+                png,
+                vec![
+                    VariantSpec {
+                        variant_key: VariantKey::Thumb,
+                        max_px: 400,
+                        quality: 80,
+                    },
+                    VariantSpec {
+                        variant_key: VariantKey::Medium,
+                        max_px: 1200,
+                        quality: 82,
+                    },
+                ],
+                &limits,
+            )
+            .await
+            .expect("batch generate");
+
+        assert_eq!(variants.len(), 2);
+        let medium = variants
+            .iter()
+            .find(|v| v.variant_key == VariantKey::Medium)
+            .unwrap();
+        let thumb = variants
+            .iter()
+            .find(|v| v.variant_key == VariantKey::Thumb)
+            .unwrap();
+        assert_eq!(medium.mime, "image/webp");
+        assert_eq!((medium.width, medium.height), (1200, 750));
+        assert_eq!(thumb.mime, "image/webp");
+        assert_eq!((thumb.width, thumb.height), (400, 250));
+    }
+
+    #[tokio::test]
+    async fn process_upload_with_hashes_reuses_precomputed_only_when_unmodified() {
+        let limits = MediaLimits::default();
+        let proc = DefaultMediaProcessor::with_limits(2, limits);
+        let png = make_png(32, 32);
+
+        let res = proc
+            .process_upload_with_hashes(
+                png,
+                ProcessImageOptions {
+                    strip_exif: false,
+                    save_format: SaveFormat::Original,
+                    save_quality: 85,
+                    is_animated: false,
+                    limits,
+                },
+                Some(PrecomputedHashes {
+                    blake3: "pre-b3".to_string(),
+                    sha256: "pre-s256".to_string(),
+                }),
+            )
+            .await
+            .unwrap();
+        assert!(!res.modified);
+        assert_eq!(res.blake3, "pre-b3");
+        assert_eq!(res.sha256, "pre-s256");
+
+        let res_webp = proc
+            .process_upload_with_hashes(
+                make_png(32, 32),
+                ProcessImageOptions {
+                    strip_exif: true,
+                    save_format: SaveFormat::Webp,
+                    save_quality: 85,
+                    is_animated: false,
+                    limits,
+                },
+                Some(PrecomputedHashes {
+                    blake3: "pre-b3".to_string(),
+                    sha256: "pre-s256".to_string(),
+                }),
+            )
+            .await
+            .unwrap();
+        assert!(res_webp.modified);
+        assert_ne!(res_webp.blake3, "pre-b3");
+        assert_ne!(res_webp.sha256, "pre-s256");
+    }
 }

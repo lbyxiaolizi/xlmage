@@ -25,10 +25,12 @@ pub const BACKEND_NAME: &str = "sqlite";
 
 static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("../../migrations/sqlite");
 
-/// SQLite-backed implementation of [`Database`].
+/// SQLite-backed implementation of [`Database`] with separated write (`max_connections=1`)
+/// and concurrent read-only (`mode=ro`, `query_only=ON`) connection pools for file DBs.
 #[derive(Clone)]
 pub struct SqliteDatabase {
-    pool: SqlitePool,
+    read_pool: SqlitePool,
+    write_pool: SqlitePool,
     role_groups: Arc<repos_auth::SqliteRoleGroupRepo>,
     users: Arc<repos_auth::SqliteUserRepo>,
     sessions: Arc<repos_auth::SqliteSessionRepo>,
@@ -45,15 +47,18 @@ pub struct SqliteDatabase {
 }
 
 impl SqliteDatabase {
-    /// Connects to a SQLite database URL and enforces WAL, synchronous=NORMAL, foreign_keys=ON,
-    /// and busy_timeout=5000 on every connection via `after_connect`.
+    /// Connects to a SQLite database URL, configuring separate writer (`max_connections=1`,
+    /// WAL, synchronous=NORMAL, foreign_keys=ON, busy_timeout=5000, memory temp/cache/mmap)
+    /// and reader (`read_only`, `query_only=ON`) pools for file-backed databases.
     pub async fn connect(url: &str, max_connections: u32) -> Result<Self, CoreError> {
         let options = SqliteConnectOptions::from_str(url).map_err(|e| {
             CoreError::Config(format!("invalid sqlite database URL: {e}"))
         })?;
+        let is_memory = url.contains(":memory:") || url.contains("mode=memory");
+        let write_conns = if is_memory { max_connections.max(1) } else { 1 };
 
-        let pool = SqlitePoolOptions::new()
-            .max_connections(max_connections.max(1))
+        let write_pool = SqlitePoolOptions::new()
+            .max_connections(write_conns)
             .after_connect(|conn, _meta| {
                 Box::pin(async move {
                     // busy_timeout MUST run first so concurrent connects wait instead of
@@ -70,39 +75,93 @@ impl SqliteDatabase {
                     sqlx::query("PRAGMA synchronous = NORMAL;")
                         .execute(&mut *conn)
                         .await?;
+                    sqlx::query("PRAGMA temp_store = MEMORY;")
+                        .execute(&mut *conn)
+                        .await?;
+                    sqlx::query("PRAGMA cache_size = -32000;")
+                        .execute(&mut *conn)
+                        .await?;
+                    sqlx::query("PRAGMA mmap_size = 268435456;")
+                        .execute(&mut *conn)
+                        .await?;
+                    sqlx::query("PRAGMA journal_size_limit = 67108864;")
+                        .execute(&mut *conn)
+                        .await?;
                     Ok(())
                 })
             })
-            .connect_with(options)
+            .connect_with(options.clone())
             .await
             .map_err(map_sqlx_error)?;
 
-        Ok(Self::from_pool(pool))
+        let read_pool = if is_memory {
+            write_pool.clone()
+        } else {
+            let read_opts = options.read_only(true).create_if_missing(false);
+            SqlitePoolOptions::new()
+                .max_connections(max_connections.max(4))
+                .after_connect(|conn, _meta| {
+                    Box::pin(async move {
+                        sqlx::query("PRAGMA busy_timeout = 5000;")
+                            .execute(&mut *conn)
+                            .await?;
+                        sqlx::query("PRAGMA query_only = ON;")
+                            .execute(&mut *conn)
+                            .await?;
+                        sqlx::query("PRAGMA temp_store = MEMORY;")
+                            .execute(&mut *conn)
+                            .await?;
+                        sqlx::query("PRAGMA cache_size = -16000;")
+                            .execute(&mut *conn)
+                            .await?;
+                        sqlx::query("PRAGMA mmap_size = 268435456;")
+                            .execute(&mut *conn)
+                            .await?;
+                        Ok(())
+                    })
+                })
+                .connect_with(read_opts)
+                .await
+                .map_err(map_sqlx_error)?
+        };
+
+        Ok(Self::from_pools(read_pool, write_pool))
     }
 
-    /// Wraps an already-configured [`SqlitePool`].
-    pub fn from_pool(pool: SqlitePool) -> Self {
+    /// Wraps already-configured read and write [`SqlitePool`]s.
+    pub fn from_pools(read_pool: SqlitePool, write_pool: SqlitePool) -> Self {
         Self {
-            role_groups: Arc::new(repos_auth::SqliteRoleGroupRepo::new(pool.clone())),
-            users: Arc::new(repos_auth::SqliteUserRepo::new(pool.clone())),
-            sessions: Arc::new(repos_auth::SqliteSessionRepo::new(pool.clone())),
-            api_tokens: Arc::new(repos_auth::SqliteApiTokenRepo::new(pool.clone())),
-            storage_strategies: Arc::new(repos_storage::SqliteStorageStrategyRepo::new(pool.clone())),
-            storage_objects: Arc::new(repos_storage::SqliteStorageObjectRepo::new(pool.clone())),
-            image_variants: Arc::new(repos_storage::SqliteImageVariantRepo::new(pool.clone())),
-            albums: Arc::new(repos_media::SqliteAlbumRepo::new(pool.clone())),
-            images: Arc::new(repos_media::SqliteImageRepo::new(pool.clone())),
-            share_links: Arc::new(repos_media::SqliteShareLinkRepo::new(pool.clone())),
-            jobs: Arc::new(repos_ops::SqliteJobRepo::new(pool.clone())),
-            audit_logs: Arc::new(repos_ops::SqliteAuditLogRepo::new(pool.clone())),
-            settings: Arc::new(repos_ops::SqliteSettingsRepo::new(pool.clone())),
-            pool,
+            role_groups: Arc::new(repos_auth::SqliteRoleGroupRepo::new(read_pool.clone(), write_pool.clone())),
+            users: Arc::new(repos_auth::SqliteUserRepo::new(read_pool.clone(), write_pool.clone())),
+            sessions: Arc::new(repos_auth::SqliteSessionRepo::new(read_pool.clone(), write_pool.clone())),
+            api_tokens: Arc::new(repos_auth::SqliteApiTokenRepo::new(read_pool.clone(), write_pool.clone())),
+            storage_strategies: Arc::new(repos_storage::SqliteStorageStrategyRepo::new(read_pool.clone(), write_pool.clone())),
+            storage_objects: Arc::new(repos_storage::SqliteStorageObjectRepo::new(read_pool.clone(), write_pool.clone())),
+            image_variants: Arc::new(repos_storage::SqliteImageVariantRepo::new(read_pool.clone(), write_pool.clone())),
+            albums: Arc::new(repos_media::SqliteAlbumRepo::new(read_pool.clone(), write_pool.clone())),
+            images: Arc::new(repos_media::SqliteImageRepo::new(read_pool.clone(), write_pool.clone())),
+            share_links: Arc::new(repos_media::SqliteShareLinkRepo::new(read_pool.clone(), write_pool.clone())),
+            jobs: Arc::new(repos_ops::SqliteJobRepo::new(read_pool.clone(), write_pool.clone())),
+            audit_logs: Arc::new(repos_ops::SqliteAuditLogRepo::new(read_pool.clone(), write_pool.clone())),
+            settings: Arc::new(repos_ops::SqliteSettingsRepo::new(read_pool.clone(), write_pool.clone())),
+            read_pool,
+            write_pool,
         }
     }
 
-    /// Returns a reference to the underlying [`SqlitePool`].
+    /// Wraps an already-configured [`SqlitePool`] for both reads and writes.
+    pub fn from_pool(pool: SqlitePool) -> Self {
+        Self::from_pools(pool.clone(), pool)
+    }
+
+    /// Returns a reference to the underlying writer [`SqlitePool`].
     pub fn pool(&self) -> &SqlitePool {
-        &self.pool
+        &self.write_pool
+    }
+
+    /// Returns a reference to the underlying reader [`SqlitePool`].
+    pub fn read_pool(&self) -> &SqlitePool {
+        &self.read_pool
     }
 
     /// Returns an `Arc`-injected [`Repositories`] bundle.
@@ -124,9 +183,10 @@ impl SqliteDatabase {
         }
     }
 
-    /// Gracefully closes the connection pool.
+    /// Gracefully closes both read and write connection pools.
     pub async fn close(&self) {
-        self.pool.close().await;
+        self.read_pool.close().await;
+        self.write_pool.close().await;
     }
 }
 
@@ -144,14 +204,14 @@ impl Database for SqliteDatabase {
 
     async fn ping(&self) -> Result<(), CoreError> {
         let _: i32 = sqlx::query_scalar("SELECT 1")
-            .fetch_one(&self.pool)
+            .fetch_one(&self.read_pool)
             .await
             .map_err(map_sqlx_error)?;
         Ok(())
     }
 
     async fn migrate(&self) -> Result<(), CoreError> {
-        MIGRATOR.run(&self.pool).await.map_err(map_migrate_error)
+        MIGRATOR.run(&self.write_pool).await.map_err(map_migrate_error)
     }
 
     fn role_groups(&self) -> &dyn RoleGroupRepo {

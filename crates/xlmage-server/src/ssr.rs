@@ -5,7 +5,7 @@
 use askama::Template;
 use axum::Form;
 use axum::extract::{Multipart, Path, Query, State};
-use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Redirect, Response};
 use serde::Deserialize;
 use url::Url;
@@ -21,7 +21,7 @@ use crate::auth::{
     resolve_optional_auth, sign_share_cookie_value, verify_share_cookie,
 };
 use crate::error::{AppError, html_error_response, safe_instance_path, trace_id_from_ext};
-use crate::gateway::stream_object_or_variant;
+use crate::gateway::stream_object_or_variant_with_head;
 use crate::middleware::{ClientIp, apply_ssr_security_headers};
 use crate::state::{AppState, SHARE_COOKIE_TTL_MS};
 use crate::upload::execute_upload;
@@ -647,6 +647,7 @@ pub async fn unlock_share(
 /// `GET /s/{code}/media/{short_id}` — live-validated share media proxy.
 pub async fn share_media_original(
     State(state): State<AppState>,
+    method: Method,
     Path((raw_code, raw_short_id)): Path<(String, String)>,
     headers: HeaderMap,
     ext: axum::http::Extensions,
@@ -659,6 +660,7 @@ pub async fn share_media_original(
         &raw_short_id,
         MediaVariant::Orig,
         &headers,
+        method == Method::HEAD,
         &instance,
         &trace_id,
     )
@@ -668,6 +670,7 @@ pub async fn share_media_original(
 /// `GET /s/{code}/media/{short_id}/{variant}` — live-validated share variant proxy.
 pub async fn share_media_variant(
     State(state): State<AppState>,
+    method: Method,
     Path((raw_code, raw_short_id, raw_variant)): Path<(String, String, String)>,
     headers: HeaderMap,
     ext: axum::http::Extensions,
@@ -682,15 +685,27 @@ pub async fn share_media_variant(
         )
         .into_response();
     };
-    serve_share_media(&state, &raw_code, &raw_short_id, variant, &headers, &instance, &trace_id).await
+    serve_share_media(
+        &state,
+        &raw_code,
+        &raw_short_id,
+        variant,
+        &headers,
+        method == Method::HEAD,
+        &instance,
+        &trace_id,
+    )
+    .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn serve_share_media(
     state: &AppState,
     raw_code: &str,
     raw_short_id: &str,
     variant: MediaVariant,
     headers: &HeaderMap,
+    head_only: bool,
     instance: &str,
     trace_id: &str,
 ) -> Response {
@@ -793,7 +808,18 @@ async fn serve_share_media(
     }
 
     // Always proxy share media (never presign redirect) and force private, no-store.
-    stream_object_or_variant(state, &item, variant, headers, true, false, instance, trace_id).await
+    stream_object_or_variant_with_head(
+        state,
+        &item,
+        variant,
+        headers,
+        true,
+        false,
+        head_only,
+        instance,
+        trace_id,
+    )
+    .await
 }
 
 /// `GET /api/v1/images/by-token/{token}` — safe confirmation HTML page.

@@ -66,6 +66,18 @@ pub trait StorageBackend: Send + Sync {
     async fn put_stream(&self, req: PutObjectRequest, stream: ByteStream) -> Result<(), CoreError>;
     async fn put_bytes(&self, req: PutObjectRequest, data: Bytes) -> Result<(), CoreError>;
     async fn get_stream(&self, key: &str) -> Result<ByteStream, CoreError>;
+    /// Reads an inclusive byte range `[start, end_inclusive]` as an asynchronous stream.
+    async fn get_range_stream(
+        &self,
+        key: &str,
+        start: u64,
+        end_inclusive: u64,
+    ) -> Result<ByteStream, CoreError> {
+        let _ = (key, start, end_inclusive);
+        Err(CoreError::Storage(
+            "byte range streaming is not supported by this storage backend".to_string(),
+        ))
+    }
     async fn head(&self, key: &str) -> Result<Option<ObjectMetadata>, CoreError>;
     /// Deletes an object idempotently (`NotFound` must succeed).
     async fn delete(&self, key: &str) -> Result<(), CoreError>;

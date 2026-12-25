@@ -95,12 +95,13 @@ fn map_variant_row(row: &SqliteRow) -> Result<ImageVariant, CoreError> {
 // ---------------------------------------------------------------------------
 
 pub(crate) struct SqliteStorageStrategyRepo {
-    pool: SqlitePool,
+    read_pool: SqlitePool,
+    write_pool: SqlitePool,
 }
 
 impl SqliteStorageStrategyRepo {
-    pub(crate) fn new(pool: SqlitePool) -> Self {
-        Self { pool }
+    pub(crate) fn new(read_pool: SqlitePool, write_pool: SqlitePool) -> Self {
+        Self { read_pool, write_pool }
     }
 }
 
@@ -113,7 +114,7 @@ impl StorageStrategyRepo for SqliteStorageStrategyRepo {
             " FROM storage_strategies WHERE id = ?"
         ))
         .bind(id)
-        .fetch_optional(&self.pool)
+        .fetch_optional(&self.read_pool)
         .await
         .map_err(map_sqlx_error)?;
         row.as_ref().map(map_strategy_row).transpose()
@@ -126,7 +127,7 @@ impl StorageStrategyRepo for SqliteStorageStrategyRepo {
             " FROM storage_strategies WHERE name = ?"
         ))
         .bind(name)
-        .fetch_optional(&self.pool)
+        .fetch_optional(&self.read_pool)
         .await
         .map_err(map_sqlx_error)?;
         row.as_ref().map(map_strategy_row).transpose()
@@ -138,7 +139,7 @@ impl StorageStrategyRepo for SqliteStorageStrategyRepo {
             strategy_cols!(),
             " FROM storage_strategies WHERE is_default = 1"
         ))
-        .fetch_optional(&self.pool)
+        .fetch_optional(&self.read_pool)
         .await
         .map_err(map_sqlx_error)?;
         row.as_ref().map(map_strategy_row).transpose()
@@ -150,7 +151,7 @@ impl StorageStrategyRepo for SqliteStorageStrategyRepo {
             strategy_cols!(),
             " FROM storage_strategies ORDER BY is_default DESC, id ASC"
         ))
-        .fetch_all(&self.pool)
+        .fetch_all(&self.read_pool)
         .await
         .map_err(map_sqlx_error)?;
         rows.iter().map(map_strategy_row).collect()
@@ -164,7 +165,7 @@ impl StorageStrategyRepo for SqliteStorageStrategyRepo {
             WHERE is_enabled = 1
             ORDER BY is_default DESC, id ASC"
         ))
-        .fetch_all(&self.pool)
+        .fetch_all(&self.read_pool)
         .await
         .map_err(map_sqlx_error)?;
         rows.iter().map(map_strategy_row).collect()
@@ -190,7 +191,7 @@ impl StorageStrategyRepo for SqliteStorageStrategyRepo {
         .bind(input.is_default)
         .bind(input.now_ms)
         .bind(input.now_ms)
-        .fetch_one(&self.pool)
+        .fetch_one(&self.write_pool)
         .await
         .map_err(map_strategy_error)?;
         map_strategy_row(&row)
@@ -202,7 +203,7 @@ impl StorageStrategyRepo for SqliteStorageStrategyRepo {
         patch: UpdateStorageStrategy,
         now_ms: TimestampMs,
     ) -> Result<Option<StorageStrategy>, CoreError> {
-        let mut tx = begin_immediate(&self.pool).await?;
+        let mut tx = begin_immediate(&self.write_pool).await?;
         let existing_row = sqlx::query(concat!(
             "SELECT ",
             strategy_cols!(),
@@ -257,7 +258,7 @@ impl StorageStrategyRepo for SqliteStorageStrategyRepo {
     async fn delete(&self, id: i64) -> Result<bool, CoreError> {
         let res = sqlx::query("DELETE FROM storage_strategies WHERE id = ?")
             .bind(id)
-            .execute(&self.pool)
+            .execute(&self.write_pool)
             .await
             .map_err(map_delete_error)?;
         Ok(res.rows_affected() > 0)
@@ -269,12 +270,13 @@ impl StorageStrategyRepo for SqliteStorageStrategyRepo {
 // ---------------------------------------------------------------------------
 
 pub(crate) struct SqliteStorageObjectRepo {
-    pool: SqlitePool,
+    read_pool: SqlitePool,
+    write_pool: SqlitePool,
 }
 
 impl SqliteStorageObjectRepo {
-    pub(crate) fn new(pool: SqlitePool) -> Self {
-        Self { pool }
+    pub(crate) fn new(read_pool: SqlitePool, write_pool: SqlitePool) -> Self {
+        Self { read_pool, write_pool }
     }
 }
 
@@ -287,7 +289,7 @@ impl StorageObjectRepo for SqliteStorageObjectRepo {
             " FROM storage_objects WHERE id = ?"
         ))
         .bind(id)
-        .fetch_optional(&self.pool)
+        .fetch_optional(&self.read_pool)
         .await
         .map_err(map_sqlx_error)?;
         row.as_ref().map(map_object_row).transpose()
@@ -309,7 +311,7 @@ impl StorageObjectRepo for SqliteStorageObjectRepo {
         .bind(owner_id)
         .bind(strategy_id)
         .bind(blake3)
-        .fetch_optional(&self.pool)
+        .fetch_optional(&self.read_pool)
         .await
         .map_err(map_sqlx_error)?;
         row.as_ref().map(map_object_row).transpose()
@@ -336,7 +338,7 @@ impl StorageObjectRepo for SqliteStorageObjectRepo {
         .bind(input.is_animated)
         .bind(input.now_ms)
         .bind(input.now_ms)
-        .fetch_one(&self.pool)
+        .fetch_one(&self.write_pool)
         .await
         .map_err(map_sqlx_error)?;
         map_object_row(&row)
@@ -354,7 +356,7 @@ impl StorageObjectRepo for SqliteStorageObjectRepo {
         )
         .bind(now_ms)
         .bind(object_id)
-        .execute(&self.pool)
+        .execute(&self.write_pool)
         .await
         .map_err(map_sqlx_error)?;
         Ok(res.rows_affected() == 1)
@@ -376,7 +378,7 @@ impl StorageObjectRepo for SqliteStorageObjectRepo {
         )
         .bind(now_ms)
         .bind(object_id)
-        .fetch_optional(&self.pool)
+        .fetch_optional(&self.write_pool)
         .await
         .map_err(map_sqlx_error)?;
 
@@ -394,7 +396,7 @@ impl StorageObjectRepo for SqliteStorageObjectRepo {
     }
 
     async fn mark_deleted(&self, object_id: i64, now_ms: TimestampMs) -> Result<bool, CoreError> {
-        let mut tx = begin_immediate(&self.pool).await?;
+        let mut tx = begin_immediate(&self.write_pool).await?;
         let res = sqlx::query(
             "UPDATE storage_objects
             SET state = 'deleted', updated_at = ?
@@ -427,7 +429,7 @@ impl StorageObjectRepo for SqliteStorageObjectRepo {
             LIMIT ?"
         ))
         .bind(clamp_limit(limit))
-        .fetch_all(&self.pool)
+        .fetch_all(&self.read_pool)
         .await
         .map_err(map_sqlx_error)?;
         rows.iter().map(map_object_row).collect()
@@ -439,12 +441,13 @@ impl StorageObjectRepo for SqliteStorageObjectRepo {
 // ---------------------------------------------------------------------------
 
 pub(crate) struct SqliteImageVariantRepo {
-    pool: SqlitePool,
+    read_pool: SqlitePool,
+    write_pool: SqlitePool,
 }
 
 impl SqliteImageVariantRepo {
-    pub(crate) fn new(pool: SqlitePool) -> Self {
-        Self { pool }
+    pub(crate) fn new(read_pool: SqlitePool, write_pool: SqlitePool) -> Self {
+        Self { read_pool, write_pool }
     }
 }
 
@@ -473,7 +476,7 @@ impl ImageVariantRepo for SqliteImageVariantRepo {
         .bind(input.height)
         .bind(input.size_bytes)
         .bind(input.now_ms)
-        .fetch_one(&self.pool)
+        .fetch_one(&self.write_pool)
         .await
         .map_err(map_sqlx_error)?;
         map_variant_row(&row)
@@ -492,7 +495,7 @@ impl ImageVariantRepo for SqliteImageVariantRepo {
         ))
         .bind(object_id)
         .bind(variant_key.as_str())
-        .fetch_optional(&self.pool)
+        .fetch_optional(&self.read_pool)
         .await
         .map_err(map_sqlx_error)?;
         row.as_ref().map(map_variant_row).transpose()
@@ -507,7 +510,7 @@ impl ImageVariantRepo for SqliteImageVariantRepo {
             ORDER BY variant_key ASC"
         ))
         .bind(object_id)
-        .fetch_all(&self.pool)
+        .fetch_all(&self.read_pool)
         .await
         .map_err(map_sqlx_error)?;
         rows.iter().map(map_variant_row).collect()
@@ -516,7 +519,7 @@ impl ImageVariantRepo for SqliteImageVariantRepo {
     async fn delete_by_object(&self, object_id: i64) -> Result<u64, CoreError> {
         let res = sqlx::query("DELETE FROM image_variants WHERE object_id = ?")
             .bind(object_id)
-            .execute(&self.pool)
+            .execute(&self.write_pool)
             .await
             .map_err(map_sqlx_error)?;
         Ok(res.rows_affected())

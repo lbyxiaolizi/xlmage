@@ -64,7 +64,7 @@ tracing-subscriber = { version = "0.3.24", features = ["env-filter", "fmt", "jso
 # Web / HTTP / API / Templates / Static embed
 axum = { version = "0.8.9", features = ["multipart"] }
 tower = "0.5.3"
-tower-http = { version = "0.7.1", features = ["trace", "limit", "request-id", "timeout", "sensitive-headers"] }
+tower-http = { version = "0.7.1", features = ["compression-gzip", "trace", "limit", "request-id", "timeout", "sensitive-headers"] }
 utoipa = { version = "6.0.0", features = ["macros", "axum_extras", "uuid"] }
 askama = "0.16.1"
 rust-embed = "8.14.0"
@@ -96,6 +96,7 @@ zeroize = "1.9.2"
 
 # CLI & allocator
 clap = { version = "4.6.10", features = ["derive", "env"] }
+flate2 = "1.1.11"
 mimalloc = "0.1.52"
 
 # Frontend / WASM (excluded from default-members; resolved in shared Cargo.lock)
@@ -103,7 +104,6 @@ leptos = { version = "0.8.23", features = ["csr"] }
 leptos_meta = "0.8.7"
 leptos_router = "0.8.17"
 leptos_i18n = { version = "0.6.4", default-features = false, features = ["csr", "icu_compiled_data"] }
-thaw = { version = "=0.5.0-beta", features = ["csr"] }
 wasm-bindgen = "0.2.130"
 
 [profile.release]
@@ -113,6 +113,55 @@ codegen-units = 1
 strip = "symbols"
 panic = "abort"
 
-# Keep throughput-sensitive image processing crate optimized for speed (docs/design.md 3.4)
+# Keep throughput-sensitive image processing, server, hashing, and DB crates optimized for speed,
+# while preserving `opt-level = "z"` for wasm32 crates.
 [profile.release.package.xlmage-media]
+opt-level = 3
+
+[profile.release.package.xlmage-server]
+opt-level = 3
+
+[profile.release.package.xlmage-core]
+opt-level = 3
+
+[profile.release.package.xlmage-db]
+opt-level = 3
+
+[profile.release.package.xlmage-storage]
+opt-level = 3
+
+[profile.release.package.image]
+opt-level = 3
+
+[profile.release.package.fast_image_resize]
+opt-level = 3
+
+[profile.release.package.zenwebp]
+opt-level = 3
+
+[profile.release.package.blake3]
+opt-level = 3
+
+[profile.release.package."sha2@0.11.3"]
+opt-level = 3
+
+[profile.release.package.argon2]
+opt-level = 3
+
+[profile.release.package.zune-jpeg]
+opt-level = 3
+
+[profile.release.package.png]
+opt-level = 3
+
+[profile.release.package.fdeflate]
+opt-level = 3
+
+[profile.release.package.flate2]
+opt-level = 3
+
+[profile.release.package.hyper]
+opt-level = 3
+
+[profile.release.package.sqlx-sqlite]
 opt-level = 3
