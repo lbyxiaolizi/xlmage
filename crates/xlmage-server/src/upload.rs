@@ -1,7 +1,7 @@
 //! Primary upload pipeline (`POST /api/v1/upload`) and read-only precheck
 //! (`POST /api/v1/upload/precheck`), strictly implementing `docs/design.md` section 6.1.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
 use axum::Json;
@@ -31,33 +31,42 @@ use crate::error::{AppError, trace_id_from_ext};
 use crate::middleware::ClientIp;
 use crate::state::AppState;
 use crate::urls::{
-    build_image_links, image_delete_url, image_primary_url, image_variant_url, image_viewer_url,
+    build_image_links, image_delete_url, image_primary_url_parts, image_variant_url,
+    image_viewer_url,
 };
 
 const MAX_SNIFF_HEADER_BYTES: usize = 64 * 1024;
 const IN_MEMORY_SPOOL_LIMIT: usize = 4 * 1024 * 1024;
 const MAX_EXPIRES_IN_SECONDS: u64 = 10 * 365 * 24 * 3600; // 10 years
 
-/// RAII guard guaranteeing temporary upload files are deleted on every exit path.
+/// RAII guard guaranteeing temporary upload files are deleted exactly once on every exit path.
 struct TempFileGuard {
-    path: PathBuf,
+    path: Option<PathBuf>,
 }
 
 impl TempFileGuard {
     fn new(path: PathBuf) -> Self {
-        Self { path }
+        Self { path: Some(path) }
     }
 
-    async fn cleanup(self) {
-        let path = self.path.clone();
-        drop(self);
-        let _ = tokio::fs::remove_file(path).await;
+    fn path(&self) -> &Path {
+        self.path
+            .as_deref()
+            .expect("TempFileGuard path already cleaned up")
+    }
+
+    async fn cleanup(mut self) {
+        if let Some(path) = self.path.take() {
+            let _ = tokio::fs::remove_file(path).await;
+        }
     }
 }
 
 impl Drop for TempFileGuard {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
+        if let Some(path) = self.path.take() {
+            let _ = std::fs::remove_file(path);
+        }
     }
 }
 
@@ -79,6 +88,12 @@ struct StagedUpload {
     original_filename: String,
     blake3_hex: String,
     sha256_hex: String,
+}
+
+impl StagedUpload {
+    async fn cleanup(self) {
+        self.payload.cleanup().await;
+    }
 }
 
 #[derive(Default)]
@@ -190,108 +205,123 @@ pub(crate) async fn execute_upload(
     let mut staged: Option<StagedUpload> = None;
     let mut form = UploadFormFields::default();
 
-    loop {
-        let field = match multipart.next_field().await {
-            Ok(Some(f)) => f,
-            Ok(None) => break,
-            Err(err) => {
-                let msg = err.body_text();
-                if msg.to_ascii_lowercase().contains("length limit") {
+    let parse_res: Result<(), AppError> = async {
+        loop {
+            let field = match multipart.next_field().await {
+                Ok(Some(f)) => f,
+                Ok(None) => break,
+                Err(err) => {
+                    let msg = err.body_text();
+                    if msg.to_ascii_lowercase().contains("length limit") {
+                        return Err(AppError::from_core(
+                            CoreError::FileTooLarge {
+                                actual: max_bytes.saturating_add(1),
+                                limit: max_bytes,
+                            },
+                            instance,
+                            trace_id,
+                        ));
+                    }
                     return Err(AppError::from_core(
-                        CoreError::FileTooLarge {
-                            actual: max_bytes.saturating_add(1),
-                            limit: max_bytes,
-                        },
+                        CoreError::InvalidRequest(format!("invalid multipart payload: {msg}")),
                         instance,
                         trace_id,
                     ));
                 }
-                return Err(AppError::from_core(
-                    CoreError::InvalidRequest(format!("invalid multipart payload: {msg}")),
-                    instance,
-                    trace_id,
-                ));
-            }
-        };
+            };
 
-        let name = field.name().unwrap_or("").to_string();
-        match name.as_str() {
-            "file" | "image" | "smfile" => {
-                if staged.is_some() {
-                    return Err(AppError::from_core(
-                        CoreError::InvalidRequest("only one file field is permitted".to_string()),
-                        instance,
-                        trace_id,
-                    ));
+            let name = field.name().unwrap_or("").to_string();
+            match name.as_str() {
+                "file" | "image" | "smfile" => {
+                    if staged.is_some() {
+                        return Err(AppError::from_core(
+                            CoreError::InvalidRequest(
+                                "only one file field is permitted".to_string(),
+                            ),
+                            instance,
+                            trace_id,
+                        ));
+                    }
+                    let raw_filename = field.file_name().unwrap_or("image").to_string();
+                    let safe_filename = sanitize_display_filename(&raw_filename);
+                    let s = stream_field_to_temp(state, field, safe_filename, max_bytes)
+                        .await
+                        .map_err(|err| AppError::from_core(err, instance, trace_id))?;
+                    staged = Some(s);
                 }
-                let raw_filename = field.file_name().unwrap_or("image").to_string();
-                let safe_filename = sanitize_display_filename(&raw_filename);
-                let s = stream_field_to_temp(state, field, safe_filename, max_bytes)
-                    .await
-                    .map_err(|err| AppError::from_core(err, instance, trace_id))?;
-                staged = Some(s);
-            }
-            "strategy_id" if !guest_only && auth.is_some() => {
-                let txt = field.text().await.unwrap_or_default();
-                let trimmed = txt.trim();
-                if !trimmed.is_empty() {
-                    match trimmed.parse::<i64>() {
-                        Ok(id) => form.strategy_id = Some(id),
-                        Err(_) => {
-                            return Err(AppError::from_core(
-                                CoreError::InvalidStrategy(
-                                    "strategy_id must be an integer".to_string(),
-                                ),
-                                instance,
-                                trace_id,
-                            ));
+                "strategy_id" if !guest_only && auth.is_some() => {
+                    let txt = field.text().await.unwrap_or_default();
+                    let trimmed = txt.trim();
+                    if !trimmed.is_empty() {
+                        match trimmed.parse::<i64>() {
+                            Ok(id) => form.strategy_id = Some(id),
+                            Err(_) => {
+                                return Err(AppError::from_core(
+                                    CoreError::InvalidStrategy(
+                                        "strategy_id must be an integer".to_string(),
+                                    ),
+                                    instance,
+                                    trace_id,
+                                ));
+                            }
                         }
                     }
                 }
-            }
-            "album_id" if !guest_only && auth.is_some() => {
-                let txt = field.text().await.unwrap_or_default();
-                let trimmed = txt.trim();
-                if !trimmed.is_empty() {
-                    let id = ShortId::parse(trimmed)
-                        .map_err(|e| AppError::from_core(CoreError::from(e), instance, trace_id))?;
-                    form.album_id = Some(id);
+                "album_id" if !guest_only && auth.is_some() => {
+                    let txt = field.text().await.unwrap_or_default();
+                    let trimmed = txt.trim();
+                    if !trimmed.is_empty() {
+                        let id = ShortId::parse(trimmed).map_err(|e| {
+                            AppError::from_core(CoreError::from(e), instance, trace_id)
+                        })?;
+                        form.album_id = Some(id);
+                    }
                 }
-            }
-            "visibility" if !guest_only && auth.is_some() => {
-                let txt = field.text().await.unwrap_or_default();
-                let trimmed = txt.trim();
-                if !trimmed.is_empty() {
-                    let vis = ImageVisibility::from_str(trimmed)
-                        .map_err(|e| AppError::from_core(CoreError::from(e), instance, trace_id))?;
-                    form.visibility = Some(vis);
+                "visibility" if !guest_only && auth.is_some() => {
+                    let txt = field.text().await.unwrap_or_default();
+                    let trimmed = txt.trim();
+                    if !trimmed.is_empty() {
+                        let vis = ImageVisibility::from_str(trimmed).map_err(|e| {
+                            AppError::from_core(CoreError::from(e), instance, trace_id)
+                        })?;
+                        form.visibility = Some(vis);
+                    }
                 }
-            }
-            "expires_in_seconds" if !guest_only => {
-                let txt = field.text().await.unwrap_or_default();
-                let trimmed = txt.trim();
-                if !trimmed.is_empty() {
-                    match trimmed.parse::<u64>() {
-                        Ok(secs) if secs > 0 && secs <= MAX_EXPIRES_IN_SECONDS => {
-                            form.expires_in_seconds = Some(secs);
-                        }
-                        _ => {
-                            return Err(AppError::from_core(
-                                CoreError::InvalidRequest(
-                                    "expires_in_seconds must be a positive integer (max 10 years)"
-                                        .to_string(),
-                                ),
-                                instance,
-                                trace_id,
-                            ));
+                "expires_in_seconds" if !guest_only => {
+                    let txt = field.text().await.unwrap_or_default();
+                    let trimmed = txt.trim();
+                    if !trimmed.is_empty() {
+                        match trimmed.parse::<u64>() {
+                            Ok(secs) if secs > 0 && secs <= MAX_EXPIRES_IN_SECONDS => {
+                                form.expires_in_seconds = Some(secs);
+                            }
+                            _ => {
+                                return Err(AppError::from_core(
+                                    CoreError::InvalidRequest(
+                                        "expires_in_seconds must be a positive integer (max 10 years)"
+                                            .to_string(),
+                                    ),
+                                    instance,
+                                    trace_id,
+                                ));
+                            }
                         }
                     }
                 }
-            }
-            _ => {
-                // Ignore unknown metadata fields safely without buffering indefinitely.
+                _ => {
+                    // Ignore unknown metadata fields safely without buffering indefinitely.
+                }
             }
         }
+        Ok(())
+    }
+    .await;
+
+    if let Err(err) = parse_res {
+        if let Some(s) = staged {
+            s.cleanup().await;
+        }
+        return Err(err);
     }
 
     let Some(staged) = staged else {
@@ -304,67 +334,52 @@ pub(crate) async fn execute_upload(
         ));
     };
 
-    let visibility = if auth.is_some() {
-        form.visibility.unwrap_or(ImageVisibility::Public)
-    } else {
-        ImageVisibility::Public
-    };
-    if !visibility.is_mvp_db_supported() {
-        staged.payload.cleanup().await;
-        return Err(AppError::from_core(
-            CoreError::InvalidRequest("visibility 'unlisted' is not supported in MVP".to_string()),
-            instance,
-            trace_id,
-        ));
-    }
+    let validated = async {
+        let visibility = if auth.is_some() {
+            form.visibility.unwrap_or(ImageVisibility::Public)
+        } else {
+            ImageVisibility::Public
+        };
+        if !visibility.is_mvp_db_supported() {
+            return Err(CoreError::InvalidRequest(
+                "visibility 'unlisted' is not supported in MVP".to_string(),
+            ));
+        }
 
-    let strategy = match resolve_group_strategy(state, group.id, form.strategy_id).await {
-        Ok(s) => s,
+        let strategy = resolve_group_strategy(state, group.id, form.strategy_id).await?;
+
+        // Validate optional album ownership before doing image processing / storage writes.
+        let target_album = match form.album_id {
+            Some(ref album_short_id) => {
+                let Some(ref a) = auth else {
+                    return Err(CoreError::Forbidden(
+                        "authentication required to upload into an album".to_string(),
+                    ));
+                };
+                let album = state
+                    .repos
+                    .albums
+                    .find_by_short_id(album_short_id.as_str())
+                    .await?
+                    .ok_or_else(|| CoreError::NotFound("album not found".to_string()))?;
+                if !a.is_admin() && album.owner_id != a.user.id {
+                    return Err(CoreError::NotFound("album not found".to_string()));
+                }
+                Some(album)
+            }
+            None => None,
+        };
+
+        Ok((visibility, strategy, target_album))
+    }
+    .await;
+
+    let (visibility, strategy, target_album) = match validated {
+        Ok(v) => v,
         Err(err) => {
-            staged.payload.cleanup().await;
+            staged.cleanup().await;
             return Err(AppError::from_core(err, instance, trace_id));
         }
-    };
-
-    // Validate optional album ownership before doing image processing / storage writes.
-    let target_album = match form.album_id {
-        Some(ref album_short_id) => {
-            let Some(ref a) = auth else {
-                staged.payload.cleanup().await;
-                return Err(AppError::from_core(
-                    CoreError::Forbidden(
-                        "authentication required to upload into an album".to_string(),
-                    ),
-                    instance,
-                    trace_id,
-                ));
-            };
-            let album = match state.repos.albums.find_by_short_id(album_short_id.as_str()).await {
-                Ok(Some(alb)) => alb,
-                Ok(None) => {
-                    staged.payload.cleanup().await;
-                    return Err(AppError::from_core(
-                        CoreError::NotFound("album not found".to_string()),
-                        instance,
-                        trace_id,
-                    ));
-                }
-                Err(err) => {
-                    staged.payload.cleanup().await;
-                    return Err(AppError::from_core(err, instance, trace_id));
-                }
-            };
-            if !a.is_admin() && album.owner_id != a.user.id {
-                staged.payload.cleanup().await;
-                return Err(AppError::from_core(
-                    CoreError::NotFound("album not found".to_string()),
-                    instance,
-                    trace_id,
-                ));
-            }
-            Some(album)
-        }
-        None => None,
     };
 
     complete_staged_upload(
@@ -394,70 +409,95 @@ async fn stream_field_to_temp(
     let mut sha256_hasher = Sha256::new();
     let mut total: u64 = 0;
 
-    while let Some(chunk) = field.chunk().await.map_err(|e| {
-        CoreError::InvalidRequest(format!("failed reading upload stream: {}", e.body_text()))
-    })? {
-        total = total.saturating_add(chunk.len() as u64);
-        if total > max_bytes {
+    let stream_res: Result<StagedPayload, CoreError> = async {
+        while let Some(chunk) = field.chunk().await.map_err(|e| {
+            CoreError::InvalidRequest(format!("failed reading upload stream: {}", e.body_text()))
+        })? {
+            total = total.saturating_add(chunk.len() as u64);
+            if total > max_bytes {
+                return Err(CoreError::FileTooLarge {
+                    actual: total,
+                    limit: max_bytes,
+                });
+            }
+            blake3_hasher.update(&chunk);
+            sha256_hasher.update(&chunk);
+
+            if let Some((_, ref mut file)) = spilled {
+                file.write_all(&chunk).await.map_err(|e| {
+                    CoreError::Internal(format!("failed writing upload temp file: {e}"))
+                })?;
+            } else if mem_buf.len().saturating_add(chunk.len()) <= IN_MEMORY_SPOOL_LIMIT {
+                if mem_buf.is_empty() {
+                    mem_buf.reserve(chunk.len().clamp(16 * 1024, IN_MEMORY_SPOOL_LIMIT));
+                }
+                mem_buf.extend_from_slice(&chunk);
+            } else {
+                let temp_path = state
+                    .config
+                    .media
+                    .temp_dir
+                    .join(format!("{}.upload", generate_object_uuid()));
+                let guard = TempFileGuard::new(temp_path.clone());
+                let file_res = tokio::fs::File::create(&temp_path).await;
+                let mut file = match file_res {
+                    Ok(f) => f,
+                    Err(e) => {
+                        guard.cleanup().await;
+                        return Err(CoreError::Internal(format!(
+                            "failed to create upload temp file: {e}"
+                        )));
+                    }
+                };
+                if !mem_buf.is_empty() {
+                    if let Err(e) = file.write_all(&mem_buf).await {
+                        drop(file);
+                        guard.cleanup().await;
+                        return Err(CoreError::Internal(format!(
+                            "failed spilling upload buffer: {e}"
+                        )));
+                    }
+                    mem_buf = Vec::new();
+                }
+                if let Err(e) = file.write_all(&chunk).await {
+                    drop(file);
+                    guard.cleanup().await;
+                    return Err(CoreError::Internal(format!(
+                        "failed writing upload temp file: {e}"
+                    )));
+                }
+                spilled = Some((guard, file));
+            }
+        }
+
+        if let Some((guard, mut file)) = spilled.take() {
+            if let Err(e) = file.flush().await {
+                drop(file);
+                guard.cleanup().await;
+                return Err(CoreError::Internal(format!(
+                    "failed flushing upload temp file: {e}"
+                )));
+            }
+            drop(file);
+            Ok(StagedPayload::File(guard))
+        } else {
+            if total == 0 {
+                return Err(CoreError::InvalidRequest("uploaded file is empty".to_string()));
+            }
+            Ok(StagedPayload::Memory(Bytes::from(mem_buf)))
+        }
+    }
+    .await;
+
+    let payload = match stream_res {
+        Ok(p) => p,
+        Err(err) => {
             if let Some((guard, file)) = spilled.take() {
                 drop(file);
                 guard.cleanup().await;
             }
-            return Err(CoreError::FileTooLarge {
-                actual: total,
-                limit: max_bytes,
-            });
+            return Err(err);
         }
-        blake3_hasher.update(&chunk);
-        sha256_hasher.update(&chunk);
-
-        if let Some((_, ref mut file)) = spilled {
-            file.write_all(&chunk).await.map_err(|e| {
-                CoreError::Internal(format!("failed writing upload temp file: {e}"))
-            })?;
-        } else if mem_buf.len().saturating_add(chunk.len()) <= IN_MEMORY_SPOOL_LIMIT {
-            if mem_buf.is_empty() {
-                mem_buf.reserve(chunk.len().clamp(16 * 1024, IN_MEMORY_SPOOL_LIMIT));
-            }
-            mem_buf.extend_from_slice(&chunk);
-        } else {
-            let temp_path = state
-                .config
-                .media
-                .temp_dir
-                .join(format!("{}.upload", generate_object_uuid()));
-            let guard = TempFileGuard::new(temp_path.clone());
-            let mut file = tokio::fs::File::create(&temp_path).await.map_err(|e| {
-                CoreError::Internal(format!("failed to create upload temp file: {e}"))
-            })?;
-            if !mem_buf.is_empty() {
-                file.write_all(&mem_buf).await.map_err(|e| {
-                    CoreError::Internal(format!("failed spilling upload buffer: {e}"))
-                })?;
-                mem_buf = Vec::new();
-            }
-            file.write_all(&chunk).await.map_err(|e| {
-                CoreError::Internal(format!("failed writing upload temp file: {e}"))
-            })?;
-            spilled = Some((guard, file));
-        }
-    }
-
-    let payload = if let Some((guard, mut file)) = spilled {
-        file.flush().await.map_err(|e| {
-            CoreError::Internal(format!("failed flushing upload temp file: {e}"))
-        })?;
-        drop(file);
-        if total == 0 {
-            guard.cleanup().await;
-            return Err(CoreError::InvalidRequest("uploaded file is empty".to_string()));
-        }
-        StagedPayload::File(guard)
-    } else {
-        if total == 0 {
-            return Err(CoreError::InvalidRequest("uploaded file is empty".to_string()));
-        }
-        StagedPayload::Memory(Bytes::from(mem_buf))
     };
 
     let b3 = blake3_hasher.finalize().to_hex().to_string();
@@ -486,50 +526,59 @@ async fn complete_staged_upload(
     let settings = state.system_settings().await?;
 
     // Step 4: Magic-byte sniffing from leading <= 64 KiB (never trust client Content-Type).
-    let detected = match &staged.payload {
-        StagedPayload::Memory(mem) => {
-            let len = MAX_SNIFF_HEADER_BYTES.min(mem.len());
-            state.media.detect_media(&mem[..len])?
+    let detected_res = async {
+        let detected = match &staged.payload {
+            StagedPayload::Memory(mem) => {
+                let len = MAX_SNIFF_HEADER_BYTES.min(mem.len());
+                state.media.detect_media(&mem[..len])?
+            }
+            StagedPayload::File(guard) => {
+                let mut header_buf = vec![0u8; MAX_SNIFF_HEADER_BYTES];
+                let mut f = tokio::fs::File::open(guard.path())
+                    .await
+                    .map_err(|e| CoreError::Internal(format!("failed reopening temp file: {e}")))?;
+                let n = f.read(&mut header_buf).await.map_err(|e| {
+                    CoreError::Internal(format!("failed reading temp file header: {e}"))
+                })?;
+                header_buf.truncate(n);
+                state.media.detect_media(&header_buf)?
+            }
+        };
+
+        if is_svg_mime(&detected.mime) && !settings.allow_svg_upload {
+            return Err(CoreError::MimeNotAllowed(
+                "Magic byte sniffing detected 'image/svg+xml', which is disallowed by policy."
+                    .to_string(),
+            ));
         }
-        StagedPayload::File(guard) => {
-            let mut header_buf = vec![0u8; MAX_SNIFF_HEADER_BYTES];
-            let mut f = tokio::fs::File::open(&guard.path)
-                .await
-                .map_err(|e| CoreError::Internal(format!("failed reopening temp file: {e}")))?;
-            let n = f.read(&mut header_buf).await.map_err(|e| {
-                CoreError::Internal(format!("failed reading temp file header: {e}"))
-            })?;
-            header_buf.truncate(n);
-            state.media.detect_media(&header_buf)?
+        if !group.config().allows_mime(&detected.mime) {
+            return Err(CoreError::MimeNotAllowed(format!(
+                "MIME type '{}' is not allowed for this role group",
+                detected.mime
+            )));
+        }
+        Ok(detected)
+    }
+    .await;
+
+    let detected = match detected_res {
+        Ok(d) => d,
+        Err(err) => {
+            staged.cleanup().await;
+            return Err(err);
         }
     };
-
-    if is_svg_mime(&detected.mime) && !settings.allow_svg_upload {
-        staged.payload.cleanup().await;
-        return Err(CoreError::MimeNotAllowed(
-            "Magic byte sniffing detected 'image/svg+xml', which is disallowed by policy."
-                .to_string(),
-        ));
-    }
-    if !group.config().allows_mime(&detected.mime) {
-        staged.payload.cleanup().await;
-        return Err(CoreError::MimeNotAllowed(format!(
-            "MIME type '{}' is not allowed for this role group",
-            detected.mime
-        )));
-    }
 
     // Load staged bytes (zero-copy move from RAM spool, or single read from disk above 4 MiB).
     let raw_bytes = match staged.payload {
         StagedPayload::Memory(mem) => mem,
         StagedPayload::File(guard) => {
-            let bytes = Bytes::from(
-                tokio::fs::read(&guard.path)
-                    .await
-                    .map_err(|e| CoreError::Internal(format!("failed reading temp upload: {e}")))?,
-            );
+            let read_res = tokio::fs::read(guard.path()).await;
             guard.cleanup().await;
-            bytes
+            Bytes::from(
+                read_res
+                    .map_err(|e| CoreError::Internal(format!("failed reading temp upload: {e}")))?,
+            )
         }
     };
 
@@ -761,32 +810,18 @@ async fn complete_staged_upload(
         .await;
 
     let base = &state.config.server.public_base_url;
-    let fake_item = xlmage_core::ImageWithObject {
-        image: image.clone(),
-        object: xlmage_core::StorageObject {
-            id: image.object_id,
-            owner_id,
-            strategy_id: strategy.id,
-            object_key: persisted_object_key,
-            blake3: final_blake3.clone(),
-            sha256: final_sha256.clone(),
-            size_bytes: final_size as i64,
-            mime: final_mime.clone(),
-            width: width.map(|w| w as i32),
-            height: height.map(|h| h as i32),
-            is_animated,
-            ref_count: 1,
-            state: xlmage_shared::StorageObjectState::Active,
-            created_at: now_ms,
-            updated_at: now_ms,
-        },
-    };
     let strategy_for_url = if visibility == ImageVisibility::Public {
         Some(strategy)
     } else {
         None
     };
-    let url = image_primary_url(base, strategy_for_url, &fake_item)?;
+    let url = image_primary_url_parts(
+        base,
+        strategy_for_url,
+        image.short_id.as_str(),
+        visibility,
+        &persisted_object_key,
+    )?;
     let viewer_url = image_viewer_url(base, image.short_id.as_str())?;
     let thumb_url = image_variant_url(base, image.short_id.as_str(), "thumb")?;
     let medium_url = image_variant_url(base, image.short_id.as_str(), "medium")?;

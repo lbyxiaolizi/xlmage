@@ -46,21 +46,23 @@ pub fn share_url(public_base_url: &str, code: &str) -> Result<String, CoreError>
     join_public_url(public_base_url, &format!("/s/{code}"))
 }
 
-/// Computes the primary display URL for an image.
+/// Computes the primary display URL from individual image/object fields.
 ///
 /// For `public` images on a strategy with an explicit `public_url_base`, returns that CDN/domain
 /// URL; otherwise always returns `public_base_url + /r/:short_id`.
-pub fn image_primary_url(
+pub fn image_primary_url_parts(
     public_base_url: &str,
     strategy: Option<&StorageStrategy>,
-    item: &ImageWithObject,
+    short_id: &str,
+    visibility: ImageVisibility,
+    object_key: &str,
 ) -> Result<String, CoreError> {
-    if item.image.visibility == ImageVisibility::Public
+    if visibility == ImageVisibility::Public
         && let Some(strat) = strategy
         && let Some(cdn_base) = strat.public_url_base.as_deref()
         && !cdn_base.trim().is_empty()
     {
-        let mut url = join_public_url(cdn_base, &format!("/{}", item.object.object_key))?;
+        let mut url = join_public_url(cdn_base, &format!("/{object_key}"))?;
         if let Some(suffix) = strat.url_query_suffix.as_deref()
             && !suffix.trim().is_empty()
         {
@@ -73,7 +75,25 @@ pub fn image_primary_url(
         }
         return Ok(url);
     }
-    image_gateway_url(public_base_url, item.image.short_id.as_str())
+    image_gateway_url(public_base_url, short_id)
+}
+
+/// Computes the primary display URL for an image.
+///
+/// For `public` images on a strategy with an explicit `public_url_base`, returns that CDN/domain
+/// URL; otherwise always returns `public_base_url + /r/:short_id`.
+pub fn image_primary_url(
+    public_base_url: &str,
+    strategy: Option<&StorageStrategy>,
+    item: &ImageWithObject,
+) -> Result<String, CoreError> {
+    image_primary_url_parts(
+        public_base_url,
+        strategy,
+        item.image.short_id.as_str(),
+        item.image.visibility,
+        &item.object.object_key,
+    )
 }
 
 pub fn build_image_links(url: &str, filename: &str) -> ImageLinksDto {
