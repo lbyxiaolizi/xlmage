@@ -861,3 +861,133 @@ async fn upload_with_missing_album_leaves_no_orphan_storage_object_or_temp_file(
     );
     assert_eq!(count_temp_upload_files(&srv.ws), 0);
 }
+
+fn crc32_ieee(bytes: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &b in bytes {
+        crc ^= u32::from(b);
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320u32 & mask);
+        }
+    }
+    !crc
+}
+
+/// Builds a valid PNG of an exact byte size by inserting an ancillary `tEXt` chunk before `IEND`.
+fn make_exact_size_png(target_len: usize) -> Vec<u8> {
+    let base = make_png(1, 1, 42);
+    // PNG ends with 12-byte IEND chunk (4 len + 4 type + 4 crc).
+    let iend_start = base.len() - 12;
+    let chunk_overhead = 12 + 2; // length(4) + "tEXt"(4) + "k\0"(2) + crc(4)
+    assert!(
+        target_len >= base.len() + chunk_overhead,
+        "target_len too small for PNG padding"
+    );
+    let pad_len = target_len - base.len() - chunk_overhead;
+
+    let mut out = Vec::with_capacity(target_len);
+    out.extend_from_slice(&base[..iend_start]);
+
+    let data_len = 2 + pad_len;
+    out.extend_from_slice(&(data_len as u32).to_be_bytes());
+    let crc_start = out.len();
+    out.extend_from_slice(b"tEXt");
+    out.extend_from_slice(b"k\0");
+    out.resize(out.len() + pad_len, b'A');
+    let crc = crc32_ieee(&out[crc_start..]);
+    out.extend_from_slice(&crc.to_be_bytes());
+
+    out.extend_from_slice(&base[iend_start..]);
+    assert_eq!(out.len(), target_len);
+    out
+}
+
+#[tokio::test]
+async fn upload_4mib_boundary_and_spill_cleanup_on_success_and_error() {
+    const FOUR_MIB: usize = 4 * 1024 * 1024;
+    let srv = TestServer::start("4mib-boundary").await;
+    let (admin_cookie, admin_csrf, _) = srv.setup_admin().await;
+    srv.set_group_config(
+        &admin_cookie,
+        &admin_csrf,
+        DEFAULT_USER_GROUP_ID,
+        TestServer::non_mutating_config(8 * 1024 * 1024, &["image/png"]),
+    )
+    .await;
+
+    // 1. Exact 4 MiB valid PNG (stays in memory).
+    let exact_png = make_exact_size_png(FOUR_MIB);
+    let exact_b3 = blake3::hash(&exact_png).to_hex().to_string();
+    let r1 = srv
+        .client
+        .post(format!("{}/api/v1/upload", srv.base_url))
+        .header(header::COOKIE, &admin_cookie)
+        .header("x-csrf-token", &admin_csrf)
+        .multipart(Form::new().part(
+            "file",
+            Part::bytes(exact_png)
+                .file_name("exact_4mib.png")
+                .mime_str("image/png")
+                .unwrap(),
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r1.status(), StatusCode::CREATED);
+    let j1: Value = r1.json().await.unwrap();
+    assert_eq!(j1["data"]["size"], FOUR_MIB as u64);
+    assert_eq!(j1["data"]["blake3"], exact_b3);
+    assert_eq!(count_temp_upload_files(&srv.ws), 0);
+
+    // 2. Exact 4 MiB + 1 valid PNG (spills to temp file, reads once, cleans up on success).
+    let spill_png = make_exact_size_png(FOUR_MIB + 1);
+    let spill_b3 = blake3::hash(&spill_png).to_hex().to_string();
+    let r2 = srv
+        .client
+        .post(format!("{}/api/v1/upload", srv.base_url))
+        .header(header::COOKIE, &admin_cookie)
+        .header("x-csrf-token", &admin_csrf)
+        .multipart(Form::new().part(
+            "file",
+            Part::bytes(spill_png)
+                .file_name("spill_4mib_plus_1.png")
+                .mime_str("image/png")
+                .unwrap(),
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r2.status(), StatusCode::CREATED);
+    let j2: Value = r2.json().await.unwrap();
+    assert_eq!(j2["data"]["size"], (FOUR_MIB + 1) as u64);
+    assert_eq!(j2["data"]["blake3"], spill_b3);
+    assert_eq!(count_temp_upload_files(&srv.ws), 0);
+
+    // 3. Exact 4 MiB + 1 invalid payload (spills to temp file, rejected by magic sniff -> cleaned up).
+    let bad = vec![b'X'; FOUR_MIB + 1];
+    let r3 = srv
+        .client
+        .post(format!("{}/api/v1/upload", srv.base_url))
+        .header(header::COOKIE, &admin_cookie)
+        .header("x-csrf-token", &admin_csrf)
+        .multipart(Form::new().part(
+            "file",
+            Part::bytes(bad)
+                .file_name("fake.png")
+                .mime_str("image/png")
+                .unwrap(),
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            r3.status(),
+            StatusCode::UNSUPPORTED_MEDIA_TYPE | StatusCode::UNPROCESSABLE_ENTITY
+        ),
+        "unexpected status for invalid spilled upload: {}",
+        r3.status()
+    );
+    assert_eq!(count_temp_upload_files(&srv.ws), 0);
+}
