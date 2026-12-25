@@ -155,6 +155,27 @@ pub struct UploadPrecheckResponse {
     pub policy_mutates_bytes: bool,
 }
 
+/// Instant-upload commit request (`POST /api/v1/upload/instant`) following a precheck hit.
+///
+/// Strictly scoped to the authenticated caller's own active `storage_objects` record on the
+/// resolved storage strategy when the active role group policy does not mutate bytes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UploadInstantRequest {
+    pub blake3: String,
+    #[serde(default)]
+    pub filename: Option<String>,
+    #[serde(default)]
+    pub strategy_id: Option<i64>,
+    #[serde(default)]
+    pub album_id: Option<ShortId>,
+    #[serde(default)]
+    pub visibility: Option<ImageVisibility>,
+    #[serde(default)]
+    pub expires_in_seconds: Option<u64>,
+    #[serde(default)]
+    pub size: Option<u64>,
+}
+
 // ---------------------------------------------------------------------------
 // Image & variant DTOs
 // ---------------------------------------------------------------------------

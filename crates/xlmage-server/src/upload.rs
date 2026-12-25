@@ -1,5 +1,6 @@
-//! Primary upload pipeline (`POST /api/v1/upload`) and read-only precheck
-//! (`POST /api/v1/upload/precheck`), strictly implementing `docs/design.md` section 6.1.
+//! Primary upload pipeline (`POST /api/v1/upload`), read-only precheck
+//! (`POST /api/v1/upload/precheck`), and policy-checked instant-upload commit
+//! (`POST /api/v1/upload/instant`), implementing `docs/design.md` section 6.1.
 
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
@@ -22,8 +23,8 @@ use xlmage_core::{
 };
 use xlmage_shared::{
     ApiResponse, DEFAULT_SHORT_ID_LEN, ImageState, ImageVisibility, Permission, ShortId,
-    UploadDataDto, UploadPrecheckRequest, UploadPrecheckResponse, format_timestamp_rfc3339,
-    is_svg_mime, sanitize_display_filename,
+    UploadDataDto, UploadInstantRequest, UploadPrecheckRequest, UploadPrecheckResponse,
+    format_timestamp_rfc3339, is_svg_mime, sanitize_display_filename,
 };
 
 use crate::auth::{AuthContext, load_guest_group, require_auth_mut, resolve_optional_auth};
@@ -347,28 +348,7 @@ pub(crate) async fn execute_upload(
         }
 
         let strategy = resolve_group_strategy(state, group.id, form.strategy_id).await?;
-
-        // Validate optional album ownership before doing image processing / storage writes.
-        let target_album = match form.album_id {
-            Some(ref album_short_id) => {
-                let Some(ref a) = auth else {
-                    return Err(CoreError::Forbidden(
-                        "authentication required to upload into an album".to_string(),
-                    ));
-                };
-                let album = state
-                    .repos
-                    .albums
-                    .find_by_short_id(album_short_id.as_str())
-                    .await?
-                    .ok_or_else(|| CoreError::NotFound("album not found".to_string()))?;
-                if !a.is_admin() && album.owner_id != a.user.id {
-                    return Err(CoreError::NotFound("album not found".to_string()));
-                }
-                Some(album)
-            }
-            None => None,
-        };
+        let target_album = validate_target_album(state, auth.as_ref(), form.album_id.as_ref()).await?;
 
         Ok((visibility, strategy, target_album))
     }
@@ -801,6 +781,43 @@ async fn complete_staged_upload(
         )
         .await;
 
+    build_upload_response(
+        state,
+        strategy,
+        &image,
+        &persisted_object_key,
+        &delete_token,
+        &final_mime,
+        final_size,
+        width,
+        height,
+        is_animated,
+        &final_blake3,
+        &final_sha256,
+        deduplicated,
+        visibility,
+        expires_at,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_upload_response(
+    state: &AppState,
+    strategy: &StorageStrategy,
+    image: &xlmage_core::ImageRecord,
+    persisted_object_key: &str,
+    delete_token: &str,
+    final_mime: &str,
+    final_size: u64,
+    width: Option<u32>,
+    height: Option<u32>,
+    is_animated: bool,
+    final_blake3: &str,
+    final_sha256: &str,
+    deduplicated: bool,
+    visibility: ImageVisibility,
+    expires_at: Option<i64>,
+) -> Result<UploadDataDto, CoreError> {
     let base = &state.config.server.public_base_url;
     let strategy_for_url = if visibility == ImageVisibility::Public {
         Some(strategy)
@@ -812,35 +829,70 @@ async fn complete_staged_upload(
         strategy_for_url,
         image.short_id.as_str(),
         visibility,
-        &persisted_object_key,
+        persisted_object_key,
     )?;
     let viewer_url = image_viewer_url(base, image.short_id.as_str())?;
     let thumb_url = image_variant_url(base, image.short_id.as_str(), "thumb")?;
     let medium_url = image_variant_url(base, image.short_id.as_str(), "medium")?;
-    let del_url = image_delete_url(base, &delete_token)?;
+    let del_url = image_delete_url(base, delete_token)?;
 
     let links = build_image_links(&url, &image.original_filename);
     Ok(UploadDataDto {
-        id: image.short_id,
+        id: image.short_id.clone(),
         url,
         viewer_url,
         thumbnail_url: thumb_url,
         medium_url,
         deletion_url: Some(del_url),
-        delete_hash: Some(delete_token),
-        filename: image.original_filename,
-        mime: final_mime,
+        delete_hash: Some(delete_token.to_string()),
+        filename: image.original_filename.clone(),
+        mime: final_mime.to_string(),
         size: final_size,
         width,
         height,
         is_animated,
-        blake3: final_blake3,
-        sha256: final_sha256,
+        blake3: final_blake3.to_string(),
+        sha256: final_sha256.to_string(),
         deduplicated,
         visibility,
         expires_at: expires_at.map(format_timestamp_rfc3339),
         links,
     })
+}
+
+fn validate_blake3_hex(raw: &str) -> Result<String, CoreError> {
+    let hash_lower = raw.trim().to_ascii_lowercase();
+    if hash_lower.len() != 64 || !hash_lower.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(CoreError::InvalidRequest(
+            "blake3 must be a 64-character hex string".to_string(),
+        ));
+    }
+    Ok(hash_lower)
+}
+
+async fn validate_target_album(
+    state: &AppState,
+    auth: Option<&AuthContext>,
+    album_short_id: Option<&ShortId>,
+) -> Result<Option<xlmage_core::Album>, CoreError> {
+    let Some(album_short_id) = album_short_id else {
+        return Ok(None);
+    };
+    let Some(a) = auth else {
+        return Err(CoreError::Forbidden(
+            "authentication required to upload into an album".to_string(),
+        ));
+    };
+    let album = state
+        .repos
+        .albums
+        .find_by_short_id(album_short_id.as_str())
+        .await?
+        .ok_or_else(|| CoreError::NotFound("album not found".to_string()))?;
+    if !a.is_admin() && album.owner_id != a.user.id {
+        return Err(CoreError::NotFound("album not found".to_string()));
+    }
+    Ok(Some(album))
 }
 
 /// `POST /api/v1/upload/precheck` — read-only per-tenant BLAKE3 instant-upload check.
@@ -861,15 +913,10 @@ pub async fn upload_precheck(
         Err(err) => return err.into_response(),
     };
 
-    let hash_lower = req.blake3.trim().to_ascii_lowercase();
-    if hash_lower.len() != 64 || !hash_lower.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return AppError::from_core(
-            CoreError::InvalidRequest("blake3 must be a 64-character hex string".to_string()),
-            instance,
-            trace_id,
-        )
-        .into_response();
-    }
+    let hash_lower = match validate_blake3_hex(&req.blake3) {
+        Ok(h) => h,
+        Err(err) => return AppError::from_core(err, instance, trace_id).into_response(),
+    };
 
     let strategy = match resolve_group_strategy(&state, auth.group.id, req.strategy_id).await {
         Ok(s) => s,
@@ -906,6 +953,255 @@ pub async fn upload_precheck(
         },
     ))
     .into_response()
+}
+
+/// `POST /api/v1/upload/instant` — commits a new logical image record against the authenticated
+/// caller's OWN active `storage_objects` row after a precheck hit, avoiding full file re-upload.
+pub async fn upload_instant(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    ext: axum::http::Extensions,
+    Json(req): Json<UploadInstantRequest>,
+) -> Response {
+    let trace_id = trace_id_from_ext(&ext);
+    let instance = "/api/v1/upload/instant";
+    let client_ip = ext
+        .get::<ClientIp>()
+        .map(|c| c.0.to_string())
+        .unwrap_or_else(|| "unknown".to_string());
+
+    match execute_instant_upload(&state, &headers, &client_ip, req, instance, &trace_id).await {
+        Ok(data) => (
+            StatusCode::CREATED,
+            Json(ApiResponse::ok("uploaded", data)),
+        )
+            .into_response(),
+        Err(err) => err.into_response(),
+    }
+}
+
+async fn execute_instant_upload(
+    state: &AppState,
+    headers: &HeaderMap,
+    client_ip: &str,
+    req: UploadInstantRequest,
+    instance: &str,
+    trace_id: &str,
+) -> Result<UploadDataDto, AppError> {
+    // Strictly authenticated + CSRF checked + Upload scope required (guests can never instant-upload).
+    let auth = require_auth_mut(state, headers, Permission::Upload, instance, trace_id).await?;
+    if !auth.group.can_upload {
+        return Err(AppError::from_core(
+            CoreError::Forbidden("upload is disabled for your role group".to_string()),
+            instance,
+            trace_id,
+        ));
+    }
+
+    let rl_key = format!("upload:user:{}", auth.user.id);
+    let quota = RateLimitQuota::from_role_group(&auth.group.config());
+    if let RateLimitDecision::Limited {
+        retry_after_secs, ..
+    } = state.rate_limiter.check(&rl_key, quota)
+    {
+        return Err(AppError::rate_limited(retry_after_secs, instance, trace_id));
+    }
+
+    let Some(_concurrency_permit) = state.try_acquire_upload_permit(&auth.group) else {
+        return Err(AppError::rate_limited(2, instance, trace_id));
+    };
+
+    let hash_lower = validate_blake3_hex(&req.blake3)
+        .map_err(|err| AppError::from_core(err, instance, trace_id))?;
+
+    let visibility = req.visibility.unwrap_or(ImageVisibility::Public);
+    if !visibility.is_mvp_db_supported() {
+        return Err(AppError::from_core(
+            CoreError::InvalidRequest("visibility 'unlisted' is not supported in MVP".to_string()),
+            instance,
+            trace_id,
+        ));
+    }
+
+    if let Some(secs) = req.expires_in_seconds
+        && (secs == 0 || secs > MAX_EXPIRES_IN_SECONDS)
+    {
+        return Err(AppError::from_core(
+            CoreError::InvalidRequest(
+                "expires_in_seconds must be a positive integer (max 10 years)".to_string(),
+            ),
+            instance,
+            trace_id,
+        ));
+    }
+
+    let strategy = resolve_group_strategy(state, auth.group.id, req.strategy_id)
+        .await
+        .map_err(|err| AppError::from_core(err, instance, trace_id))?;
+
+    // Reject mutating policies BEFORE probing the dedup index.
+    if auth.group.policy_mutates_bytes() {
+        return Err(AppError::from_core(
+            CoreError::Conflict(
+                "active role group policy mutates uploaded bytes; direct upload required"
+                    .to_string(),
+            ),
+            instance,
+            trace_id,
+        ));
+    }
+
+    let target_album = validate_target_album(state, Some(&auth), req.album_id.as_ref())
+        .await
+        .map_err(|err| AppError::from_core(err, instance, trace_id))?;
+
+    // Strictly scoped to the authenticated caller's OWN active object on the resolved strategy.
+    // Identical 404 for nonexistent, cross-tenant, and guest objects (zero existence oracle).
+    let existing = state
+        .repos
+        .storage_objects
+        .find_active_by_dedup(auth.user.id, strategy.id, &hash_lower)
+        .await
+        .map_err(|err| AppError::from_core(err, instance, trace_id))?
+        .ok_or_else(|| {
+            AppError::from_core(
+                CoreError::NotFound("no matching active object found for instant upload".to_string()),
+                instance,
+                trace_id,
+            )
+        })?;
+
+    // Re-enforce current runtime policy against the existing server-verified object.
+    let settings = state
+        .system_settings()
+        .await
+        .map_err(|err| AppError::from_core(err, instance, trace_id))?;
+    if is_svg_mime(&existing.mime) && !settings.allow_svg_upload {
+        return Err(AppError::from_core(
+            CoreError::MimeNotAllowed(
+                "SVG uploads are currently disallowed by policy.".to_string(),
+            ),
+            instance,
+            trace_id,
+        ));
+    }
+    if !auth.group.config().allows_mime(&existing.mime) {
+        return Err(AppError::from_core(
+            CoreError::MimeNotAllowed(format!(
+                "MIME type '{}' is not allowed for this role group",
+                existing.mime
+            )),
+            instance,
+            trace_id,
+        ));
+    }
+
+    let max_bytes =
+        (auth.group.max_file_bytes.max(1) as u64).min(state.config.server.global_max_body_bytes);
+    let existing_size = existing.size_bytes.max(0) as u64;
+    if existing_size > max_bytes {
+        return Err(AppError::from_core(
+            CoreError::FileTooLarge {
+                actual: existing_size,
+                limit: max_bytes,
+            },
+            instance,
+            trace_id,
+        ));
+    }
+    if let Some(expected_size) = req.size
+        && expected_size != existing_size
+    {
+        return Err(AppError::from_core(
+            CoreError::Conflict(
+                "reported file size does not match existing object; direct upload required"
+                    .to_string(),
+            ),
+            instance,
+            trace_id,
+        ));
+    }
+
+    let safe_filename = sanitize_display_filename(req.filename.as_deref().unwrap_or("image"));
+    let now_ms = now_utc_ms();
+    let expires_at = req
+        .expires_in_seconds
+        .map(|s| now_ms.saturating_add((s as i64).saturating_mul(1_000)));
+    let short_id = generate_short_id(DEFAULT_SHORT_ID_LEN)
+        .map_err(|err| AppError::from_core(err, instance, trace_id))?;
+    let delete_token = generate_opaque_token("del_", 32)
+        .map_err(|err| AppError::from_core(err, instance, trace_id))?;
+    let delete_token_hash = sha256_hex(delete_token.as_bytes());
+
+    let img_rec = NewImageRecord {
+        short_id,
+        object_id: existing.id,
+        owner_id: Some(auth.user.id),
+        original_filename: safe_filename,
+        visibility,
+        state: ImageState::Active,
+        delete_token_hash: Some(delete_token_hash),
+        expires_at,
+        now_ms,
+    };
+
+    let image = state
+        .repos
+        .images
+        .create_deduplicated_image(
+            existing.id,
+            img_rec,
+            target_album.as_ref().map(|a| a.id),
+            now_ms,
+        )
+        .await
+        .map_err(|err| AppError::from_core(err, instance, trace_id))?
+        .ok_or_else(|| {
+            AppError::from_core(
+                CoreError::Conflict(
+                    "existing object is no longer active; direct upload required".to_string(),
+                ),
+                instance,
+                trace_id,
+            )
+        })?;
+
+    state
+        .record_audit(
+            Some(auth.user.id),
+            "image.upload",
+            Some("image"),
+            Some(image.short_id.as_str()),
+            Some(client_ip),
+            serde_json::json!({
+                "strategy_id": strategy.id,
+                "mime": existing.mime,
+                "size": existing_size,
+                "deduplicated": true,
+                "instant": true,
+                "visibility": visibility.as_str(),
+            }),
+        )
+        .await;
+
+    build_upload_response(
+        state,
+        &strategy,
+        &image,
+        &existing.object_key,
+        &delete_token,
+        &existing.mime,
+        existing_size,
+        existing.width.map(|w| w.max(0) as u32),
+        existing.height.map(|h| h.max(0) as u32),
+        existing.is_animated,
+        &existing.blake3,
+        &existing.sha256,
+        true,
+        visibility,
+        expires_at,
+    )
+    .map_err(|err| AppError::from_core(err, instance, trace_id))
 }
 
 /// Resolves an enabled storage strategy bound to `group_id`.

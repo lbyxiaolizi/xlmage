@@ -204,6 +204,13 @@ pub async fn upload_precheck(
     post("/api/v1/upload/precheck", &req, Some(csrf)).await
 }
 
+pub async fn upload_instant(
+    req: &xlmage_shared::UploadInstantRequest,
+    csrf: &str,
+) -> Result<xlmage_shared::UploadDataDto, ApiError> {
+    post("/api/v1/upload/instant", req, Some(csrf)).await
+}
+
 // ---------------------------------------------------------------------------
 // Images
 // ---------------------------------------------------------------------------

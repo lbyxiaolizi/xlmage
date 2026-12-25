@@ -24,7 +24,8 @@ pub use dto::{
     RegisterRequest, RoleGroupDto, SettingDto, SetupInitializeRequest, SetupInitializeResponse,
     SetupStatusResponse, ShareLinkDto, StorageStrategyDto, StrategyTestResult, SystemSettings, UnlockShareRequest, UpdateAlbumRequest,
     UpdateImageRequest, UpdateRoleGroupRequest, UpdateSettingRequest, UpdateStorageStrategyRequest,
-    UpdateUserRequest, UploadDataDto, UploadPrecheckRequest, UploadPrecheckResponse, UserDto,
+    UpdateUserRequest, UploadDataDto, UploadInstantRequest, UploadPrecheckRequest,
+    UploadPrecheckResponse, UserDto,
 };
 pub use enums::{
     AlbumVisibility, ImageState, ImageVisibility, JobState, JobType, MediaVariant, Permission,

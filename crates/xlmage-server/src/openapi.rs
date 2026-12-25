@@ -122,6 +122,10 @@ fn doc_upload() {}
 #[allow(dead_code)]
 fn doc_precheck() {}
 
+#[utoipa::path(post, path = "/api/v1/upload/instant", tag = "upload", responses((status = 201, description = "Instant upload committed from caller's own active object"), (status = 403, description = "Forbidden or upload disabled", body = ProblemDetailsSchema), (status = 404, description = "No matching active object or album", body = ProblemDetailsSchema), (status = 409, description = "Mutating policy, size mismatch, or object no longer active", body = ProblemDetailsSchema), (status = 413, description = "File too large", body = ProblemDetailsSchema), (status = 415, description = "Unsupported MIME", body = ProblemDetailsSchema), (status = 429, description = "Rate limited", body = ProblemDetailsSchema)))]
+#[allow(dead_code)]
+fn doc_upload_instant() {}
+
 #[utoipa::path(get, path = "/api/v1/images", tag = "images", responses((status = 200, description = "List owned images")))]
 #[allow(dead_code)]
 fn doc_list_images() {}
@@ -223,6 +227,7 @@ fn doc_admin_settings() {}
         doc_revoke_token,
         doc_upload,
         doc_precheck,
+        doc_upload_instant,
         doc_list_images,
         doc_get_image,
         doc_update_image,

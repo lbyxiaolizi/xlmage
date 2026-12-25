@@ -11,11 +11,15 @@
 //! - Optional `localStorage` guest history persistence (metadata + own `delete_hash` ONLY).
 
 use std::collections::{HashMap, HashSet};
+use std::str::FromStr;
 
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 use leptos::web_sys::{self, DragEvent, File, HtmlInputElement};
-use xlmage_shared::{AlbumDto, ImageVisibility, StorageStrategyDto, UploadDataDto};
+use xlmage_shared::{
+    AlbumDto, ImageVisibility, ShortId, StorageStrategyDto, UploadDataDto, UploadInstantRequest,
+    UploadPrecheckResponse,
+};
 
 use crate::api;
 use crate::i18n::{pick, pick_untracked, t, use_i18n};
@@ -150,6 +154,29 @@ pub fn pick_next_queued_id(
         .iter()
         .find(|(id, is_queued)| *is_queued && !in_flight_ids.contains(id))
         .map(|(id, _)| *id)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PrecheckAction {
+    BypassMutatingPolicy,
+    InstantCommit,
+    DirectUpload,
+}
+
+/// Pure decision helper mapping a precheck response to the next upload action.
+pub fn decide_precheck_action(pre: &UploadPrecheckResponse) -> PrecheckAction {
+    if pre.policy_mutates_bytes {
+        PrecheckAction::BypassMutatingPolicy
+    } else if pre.hit {
+        PrecheckAction::InstantCommit
+    } else {
+        PrecheckAction::DirectUpload
+    }
+}
+
+/// Returns `true` when an instant-upload commit error should fall back to full file upload.
+pub fn should_fallback_after_instant_error(status: u16) -> bool {
+    matches!(status, 404 | 409)
 }
 
 #[derive(Clone)]
@@ -377,6 +404,8 @@ pub fn UploadWorkbench(
                 };
                 let final_size = final_meta.size;
 
+                let vis_for_pre = vis.clone();
+                let aid_for_pre = aid.clone();
                 let pump_start = pump_after.clone();
                 let start_upload = move |file_arg: File,
                                          name_arg: String,
@@ -526,8 +555,8 @@ pub fn UploadWorkbench(
                                     return;
                                 }
                                 match pre_res {
-                                    Ok(pre) => {
-                                        if pre.policy_mutates_bytes {
+                                    Ok(pre) => match decide_precheck_action(&pre) {
+                                        PrecheckAction::BypassMutatingPolicy => {
                                             let _ = state.policy_mutates_bytes.try_set(Some(true));
                                             start_upload_worker(
                                                 file_for_upload,
@@ -541,26 +570,102 @@ pub fn UploadWorkbench(
                                                     .to_string(),
                                                 ),
                                             );
-                                        } else {
-                                            let note = if pre.hit {
-                                                Some(
-                                                    pick_untracked(
-                                                        "预检命中：服务端将去重秒传",
-                                                        "Precheck hit: server will deduplicate",
-                                                    )
-                                                    .to_string(),
-                                                )
-                                            } else {
-                                                None
+                                        }
+                                        PrecheckAction::InstantCommit => {
+                                            let parsed_album = match aid_for_pre.as_deref() {
+                                                Some(raw) => match ShortId::parse(raw) {
+                                                    Ok(id) => Some(id),
+                                                    Err(_) => {
+                                                        start_upload_worker(
+                                                            file_for_upload,
+                                                            name_for_upload,
+                                                            false,
+                                                            None,
+                                                        );
+                                                        return;
+                                                    }
+                                                },
+                                                None => None,
                                             };
+                                            let instant_req = UploadInstantRequest {
+                                                blake3: hash,
+                                                filename: Some(name_for_upload.clone()),
+                                                strategy_id: sid,
+                                                album_id: parsed_album,
+                                                visibility: ImageVisibility::from_str(&vis_for_pre)
+                                                    .ok(),
+                                                expires_in_seconds: ttl,
+                                                size: Some(final_size),
+                                            };
+                                            let instant_res =
+                                                api::upload_instant(&instant_req, &csrf_for_pre)
+                                                    .await;
+                                            if !is_item_active(handles, id) {
+                                                finish_slot(handles, id);
+                                                pump_worker_cancel.call();
+                                                return;
+                                            }
+                                            match instant_res {
+                                                Ok(data) => {
+                                                    finish_slot(handles, id);
+                                                    if record_history {
+                                                        js::push_guest_history(&data);
+                                                    }
+                                                    let _ = hit_sig.try_set(true);
+                                                    let _ = note_sig.try_set(Some(
+                                                        pick_untracked(
+                                                            "秒传命中：已跳过文件上传",
+                                                            "Instant upload: skipped file transfer",
+                                                        )
+                                                        .to_string(),
+                                                    ));
+                                                    let _ = status_sig.try_set(UploadStatus::Done(
+                                                        Box::new(data),
+                                                    ));
+                                                    if let Some(cb) = on_uploaded {
+                                                        cb.run(());
+                                                    }
+                                                    pump_worker_cancel.call();
+                                                }
+                                                Err(err)
+                                                    if should_fallback_after_instant_error(
+                                                        err.status,
+                                                    ) =>
+                                                {
+                                                    start_upload_worker(
+                                                        file_for_upload,
+                                                        name_for_upload,
+                                                        false,
+                                                        Some(
+                                                            pick_untracked(
+                                                                "秒传已失效，正在重新上传",
+                                                                "Instant upload unavailable; uploading file",
+                                                            )
+                                                            .to_string(),
+                                                        ),
+                                                    );
+                                                }
+                                                Err(err) => {
+                                                    if err.is_unauthorized() {
+                                                        state.clear_auth();
+                                                    }
+                                                    finish_slot(handles, id);
+                                                    let _ = status_sig.try_set(
+                                                        UploadStatus::Failed(err.display_message()),
+                                                    );
+                                                    pump_worker_cancel.call();
+                                                }
+                                            }
+                                        }
+                                        PrecheckAction::DirectUpload => {
                                             start_upload_worker(
                                                 file_for_upload,
                                                 name_for_upload,
-                                                pre.hit,
-                                                note,
+                                                false,
+                                                None,
                                             );
                                         }
-                                    }
+                                    },
                                     Err(_) => {
                                         start_upload_worker(
                                             file_for_upload,
@@ -1129,5 +1234,48 @@ mod tests {
         let candidates = vec![(1, false), (2, false), (3, true)];
         let in_flight = HashSet::new();
         assert_eq!(pick_next_queued_id(&candidates, &in_flight, 2), Some(3));
+    }
+
+    #[test]
+    fn decide_precheck_action_commits_only_on_non_mutating_hit() {
+        assert_eq!(
+            decide_precheck_action(&UploadPrecheckResponse {
+                hit: true,
+                policy_mutates_bytes: false,
+            }),
+            PrecheckAction::InstantCommit
+        );
+        assert_eq!(
+            decide_precheck_action(&UploadPrecheckResponse {
+                hit: false,
+                policy_mutates_bytes: false,
+            }),
+            PrecheckAction::DirectUpload
+        );
+        assert_eq!(
+            decide_precheck_action(&UploadPrecheckResponse {
+                hit: true,
+                policy_mutates_bytes: true,
+            }),
+            PrecheckAction::BypassMutatingPolicy
+        );
+        assert_eq!(
+            decide_precheck_action(&UploadPrecheckResponse {
+                hit: false,
+                policy_mutates_bytes: true,
+            }),
+            PrecheckAction::BypassMutatingPolicy
+        );
+    }
+
+    #[test]
+    fn instant_error_fallback_only_for_not_found_and_conflict() {
+        assert!(should_fallback_after_instant_error(404));
+        assert!(should_fallback_after_instant_error(409));
+        assert!(!should_fallback_after_instant_error(401));
+        assert!(!should_fallback_after_instant_error(403));
+        assert!(!should_fallback_after_instant_error(413));
+        assert!(!should_fallback_after_instant_error(415));
+        assert!(!should_fallback_after_instant_error(429));
     }
 }
