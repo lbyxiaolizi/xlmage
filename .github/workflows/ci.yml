@@ -1,0 +1,66 @@
+name: CI
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_VERSION: "1.100.1"
+
+jobs:
+  backend:
+    name: Backend (clippy & tests)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+          components: clippy, rustfmt
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Pull Postgres test image
+        # postgres_e2e.rs runs `docker run --pull=never postgres:17-alpine`
+        # and postgres_contract.rs starts an ephemeral postgres:17-alpine container.
+        run: docker pull postgres:17-alpine
+
+      - name: Clippy (workspace default members)
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Test (SQLite, PostgreSQL Docker E2E, media, server, CLI)
+        run: cargo test --locked
+
+  wasm:
+    name: WASM frontend & hasher (clippy & host tests)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain with wasm32 target
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+          components: clippy
+          targets: wasm32-unknown-unknown
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Clippy (wasm32-unknown-unknown)
+        run: cargo clippy -p xlmage-web -p xlmage-hasher-wasm --target wasm32-unknown-unknown --locked -- -D warnings
+
+      - name: Test (host unit tests for web & hasher)
+        run: cargo test --locked -p xlmage-web -p xlmage-hasher-wasm
