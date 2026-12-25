@@ -13,7 +13,9 @@ use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
 use futures_core::Stream;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::task::{Context, Poll};
+use moka::future::Cache;
 use xlmage_core::{CoreError, ImageWithObject, now_utc_ms};
 use xlmage_shared::{ImageState, ImageVisibility, MediaVariant, ShortId, VariantKey, is_svg_mime};
 
@@ -361,7 +363,7 @@ pub async fn stream_object_or_variant_with_head(
                 let len = end - start + 1;
                 if ram_cache_eligible {
                     match load_or_populate_ram_cache(
-                        state,
+                        &state.caches.media_bytes,
                         backend.as_ref(),
                         item.object.strategy_id,
                         &object_key,
@@ -369,7 +371,7 @@ pub async fn stream_object_or_variant_with_head(
                     )
                     .await
                     {
-                        Ok(full) => {
+                        Ok(Some(full)) => {
                             let s = start as usize;
                             let e = end as usize;
                             if e < full.len() && s <= e {
@@ -391,6 +393,7 @@ pub async fn stream_object_or_variant_with_head(
                                 return resp;
                             }
                         }
+                        Ok(None) => {}
                         Err(err) => {
                             return AppError::from_core(err, instance, trace_id).into_response();
                         }
@@ -419,7 +422,7 @@ pub async fn stream_object_or_variant_with_head(
 
     if ram_cache_eligible {
         match load_or_populate_ram_cache(
-            state,
+            &state.caches.media_bytes,
             backend.as_ref(),
             item.object.strategy_id,
             &object_key,
@@ -427,7 +430,7 @@ pub async fn stream_object_or_variant_with_head(
         )
         .await
         {
-            Ok(bytes) => {
+            Ok(Some(bytes)) => {
                 let mut resp = Response::new(Body::from(bytes.clone()));
                 *resp.status_mut() = StatusCode::OK;
                 apply_length_and_range_headers(&mut resp, Some(bytes.len() as u64), None);
@@ -440,6 +443,7 @@ pub async fn stream_object_or_variant_with_head(
                 );
                 return resp;
             }
+            Ok(None) => {}
             Err(err) => return AppError::from_core(err, instance, trace_id).into_response(),
         }
     }
@@ -456,29 +460,68 @@ pub async fn stream_object_or_variant_with_head(
     resp
 }
 
+#[derive(Debug)]
+enum RamCacheError {
+    TooLarge,
+    Backend(CoreError),
+}
+
+fn clone_backend_error(err: &CoreError) -> CoreError {
+    match err {
+        CoreError::NotFound(msg) => CoreError::NotFound(msg.clone()),
+        CoreError::Expired(msg) => CoreError::Expired(msg.clone()),
+        CoreError::Forbidden(msg) => CoreError::Forbidden(msg.clone()),
+        CoreError::Unauthorized(msg) => CoreError::Unauthorized(msg.clone()),
+        CoreError::Storage(msg) => CoreError::Storage(msg.clone()),
+        CoreError::ServiceUnavailable(msg) => CoreError::ServiceUnavailable(msg.clone()),
+        other => CoreError::Shared(other.code()),
+    }
+}
+
+/// Fetches an object into the RAM cache using `moka::future::Cache::try_get_with` so
+/// concurrent cold misses on the same `(strategy_id, object_key)` share one backend fetch.
+///
+/// Never caches errors or payloads exceeding `MEDIA_RAM_CACHE_MAX_BYTES`; returns `Ok(None)`
+/// when the stream exceeds `MEDIA_RAM_CACHE_MAX_BYTES` so callers can stream directly.
 async fn load_or_populate_ram_cache(
-    state: &AppState,
+    cache: &Cache<String, Bytes>,
     backend: &dyn xlmage_core::StorageBackend,
     strategy_id: i64,
     object_key: &str,
     known_size: Option<u64>,
-) -> Result<Bytes, CoreError> {
+) -> Result<Option<Bytes>, CoreError> {
     let key = CacheBundle::media_bytes_key(strategy_id, object_key);
-    if let Some(cached) = state.caches.media_bytes.get(&key).await {
-        return Ok(cached);
-    }
+    let result = cache
+        .try_get_with(key, async {
+            let mut stream = backend
+                .get_stream(object_key)
+                .await
+                .map_err(RamCacheError::Backend)?;
+            let cap = known_size.unwrap_or(16 * 1024).min(MEDIA_RAM_CACHE_MAX_BYTES) as usize;
+            let mut buf = Vec::with_capacity(cap);
+            while let Some(chunk) = std::future::poll_fn(|cx| stream.as_mut().poll_next(cx)).await {
+                let chunk = chunk.map_err(RamCacheError::Backend)?;
+                let next_len = (buf.len() as u64).saturating_add(chunk.len() as u64);
+                if next_len > MEDIA_RAM_CACHE_MAX_BYTES {
+                    return Err(RamCacheError::TooLarge);
+                }
+                buf.extend_from_slice(&chunk);
+            }
+            Ok::<Bytes, RamCacheError>(Bytes::from(buf))
+        })
+        .await;
 
-    let mut stream = backend.get_stream(object_key).await?;
-    let cap = known_size.unwrap_or(16 * 1024).min(MEDIA_RAM_CACHE_MAX_BYTES) as usize;
-    let mut buf = Vec::with_capacity(cap);
-    while let Some(chunk) = std::future::poll_fn(|cx| stream.as_mut().poll_next(cx)).await {
-        buf.extend_from_slice(&chunk?);
+    match result {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(arc_err) => match Arc::try_unwrap(arc_err) {
+            Ok(RamCacheError::TooLarge) => Ok(None),
+            Ok(RamCacheError::Backend(err)) => Err(err),
+            Err(shared) => match shared.as_ref() {
+                RamCacheError::TooLarge => Ok(None),
+                RamCacheError::Backend(err) => Err(clone_backend_error(err)),
+            },
+        },
     }
-    let bytes = Bytes::from(buf);
-    if (bytes.len() as u64) <= MEDIA_RAM_CACHE_MAX_BYTES {
-        state.caches.media_bytes.insert(key, bytes.clone()).await;
-    }
-    Ok(bytes)
 }
 
 fn apply_length_and_range_headers(
