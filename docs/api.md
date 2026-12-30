@@ -189,6 +189,8 @@ curl -sS -X POST "https://img.example.com/api/v1/upload" \
 | `GET` | `/api/v1/public/images` | 公开（受开关控制） | 分页查询公共广场图片 |
 | `GET` | `/api/v1/public/exports/{target}` | 公开 | 导出占位符版客户端配置（`target`: `sharex` \| `picgo` \| `upic`） |
 | `GET` | `/api/v1/images` | `read` | 分页查询本人图片（管理员可查全局） |
+| `POST` | `/api/v1/images/batch-update` | `upload` | 批量更新图片可见性 / 过期策略（单次去重后最多 100 项） |
+| `POST` | `/api/v1/images/batch-delete` | `delete` | 批量软删图片、撤销分享并释放对象引用（最多 100 项） |
 | `GET` | `/api/v1/images/{short_id}` | `read` | 获取图片详情、变体与所属相册 |
 | `PATCH` | `/api/v1/images/{short_id}` | `upload` / 拥有者 | 更新可见性等属性 |
 | `DELETE` | `/api/v1/images/{short_id}` | `delete` | 原子软删图片、吊销分享并释放对象引用 |
@@ -196,12 +198,45 @@ curl -sS -X POST "https://img.example.com/api/v1/upload" \
 | `POST` | `/api/v1/images/by-token/{token}/confirm` | 凭证 + 删除 CSRF | 确认页面提交删除 |
 | `DELETE` | `/api/v1/images/by-token/{token}` | 凭证 | 直接按删除令牌删除图片 |
 | `GET` / `POST` | `/api/v1/albums` | `read` / `manage_albums` | 列出 / 创建相册 |
+| `POST` | `/api/v1/albums/batch-update` | `manage_albums` | 批量更新相册可见性（最多 100 项） |
+| `POST` | `/api/v1/albums/batch-delete` | `manage_albums` | 批量删除相册并撤销分享，保留图片本体（最多 100 项） |
 | `GET` / `PATCH` / `DELETE` | `/api/v1/albums/{short_id}` | `read` / `manage_albums` | 查看 / 更新 / 删除相册 |
-| `GET` / `POST` | `/api/v1/albums/{short_id}/images` | `read` / `manage_albums` | 列出 / 批量添加相册图片 |
+| `GET` / `POST` | `/api/v1/albums/{short_id}/images` | `read` / `manage_albums` | 列出 / 批量添加相册图片（单次去重后最多 100 项） |
+| `POST` | `/api/v1/albums/{short_id}/images/remove` | `manage_albums` | 批量将图片移出相册（最多 100 项） |
 | `DELETE` | `/api/v1/albums/{short_id}/images/{image_short_id}` | `manage_albums` | 从相册移除图片 |
 | `GET` / `POST` | `/api/v1/shares` | `read` / `manage_shares` | 列出 / 创建分享链接 |
 | `DELETE` | `/api/v1/shares/{code}` | `manage_shares` | 撤销分享链接 |
 | `GET` / `POST` | `/api/v1/exports/{target}` | `read` | 导出含当前用户配置的客户端模板（`sharex` \| `picgo` \| `upic`） |
+
+**批量编辑请求与响应示例**
+
+为防止资源枚举，批量接口将不存在或无权访问的 ID 统一归入 `skipped_ids`：
+
+```json
+// POST /api/v1/images/batch-update
+// expiry.mode: "unchanged" | "clear" | "set_seconds"（配合 seconds > 0）
+{
+  "image_ids": ["a9K2xP7mQ4nR", "b8L3yQ6nR5pS"],
+  "visibility": "private",
+  "expiry": { "mode": "set_seconds", "seconds": 86400 }
+}
+
+// POST /api/v1/images/batch-delete | POST /api/v1/albums/batch-delete
+// POST /api/v1/albums/{short_id}/images/remove （字段名为 image_ids）
+{ "image_ids": ["a9K2xP7mQ4nR", "b8L3yQ6nR5pS"] }
+
+// POST /api/v1/albums/batch-update
+{ "album_ids": ["c7M4zR5pS6qT"], "visibility": "public" }
+
+// 统一响应 data（BatchOperationResponse）
+{
+  "requested": 2,
+  "succeeded": 1,
+  "skipped": 1,
+  "succeeded_ids": ["a9K2xP7mQ4nR"],
+  "skipped_ids": ["b8L3yQ6nR5pS"]
+}
+```
 
 ### 4. 管理接口（`/api/v1/admin/*`，要求管理员角色且 Token 含 `admin` Scope）
 | 方法 | 路径 | 说明 |
