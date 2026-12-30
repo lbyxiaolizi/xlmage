@@ -347,6 +347,60 @@ pub struct AlbumImageModifyRequest {
 }
 
 // ---------------------------------------------------------------------------
+// Batch editing DTOs
+// ---------------------------------------------------------------------------
+
+/// Maximum number of deduplicated target IDs accepted by any batch endpoint.
+pub const MAX_BATCH_IDS: usize = 100;
+
+/// Explicit expiration update mode avoiding `Option<Option<u64>>` JSON null ambiguity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum ExpiryUpdate {
+    #[default]
+    Unchanged,
+    Clear,
+    SetSeconds {
+        seconds: u64,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BatchUpdateImagesRequest {
+    pub image_ids: Vec<ShortId>,
+    #[serde(default)]
+    pub visibility: Option<ImageVisibility>,
+    #[serde(default)]
+    pub expiry: ExpiryUpdate,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BatchImageIdsRequest {
+    pub image_ids: Vec<ShortId>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BatchUpdateAlbumsRequest {
+    pub album_ids: Vec<ShortId>,
+    #[serde(default)]
+    pub visibility: Option<AlbumVisibility>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BatchAlbumIdsRequest {
+    pub album_ids: Vec<ShortId>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BatchOperationResponse {
+    pub requested: usize,
+    pub succeeded: usize,
+    pub skipped: usize,
+    pub succeeded_ids: Vec<ShortId>,
+    pub skipped_ids: Vec<ShortId>,
+}
+
+// ---------------------------------------------------------------------------
 // Share link DTOs
 // ---------------------------------------------------------------------------
 

@@ -1,5 +1,7 @@
 //! Image management endpoints and token-based deletion (`POST .../confirm` and `DELETE`).
 
+use std::collections::HashSet;
+
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -10,8 +12,9 @@ use xlmage_core::{
     CoreError, DeleteImageOutcome, ImageFilter, Pagination, UpdateImageRecord, now_utc_ms,
 };
 use xlmage_shared::{
-    ApiResponse, ImageState, ImageVisibility, PageQuery, PageResponse, Permission, ShortId,
-    UpdateImageRequest, sanitize_display_filename,
+    ApiResponse, BatchImageIdsRequest, BatchOperationResponse, BatchUpdateImagesRequest,
+    ExpiryUpdate, ImageState, ImageVisibility, MAX_BATCH_IDS, PageQuery, PageResponse,
+    Permission, ShortId, UpdateImageRequest, sanitize_display_filename,
 };
 
 use crate::auth::{require_auth, require_auth_mut, verify_delete_confirm_csrf};
@@ -487,6 +490,300 @@ pub async fn delete_image(
         .into_response(),
         Err(err) => AppError::from_core(err, instance, trace_id).into_response(),
     }
+}
+
+/// Deduplicates batch target IDs preserving order and enforces `1..=MAX_BATCH_IDS`.
+pub(crate) fn dedup_and_validate_batch_ids(
+    raw: &[ShortId],
+    field: &str,
+) -> Result<Vec<ShortId>, CoreError> {
+    let mut seen = HashSet::with_capacity(raw.len());
+    let mut deduped = Vec::with_capacity(raw.len());
+    for id in raw {
+        if seen.insert(id.as_str().to_string()) {
+            deduped.push(id.clone());
+        }
+    }
+    if deduped.is_empty() {
+        return Err(CoreError::InvalidRequest(format!(
+            "{field} must contain at least 1 ID"
+        )));
+    }
+    if deduped.len() > MAX_BATCH_IDS {
+        return Err(CoreError::InvalidRequest(format!(
+            "{field} exceeds maximum batch size of {MAX_BATCH_IDS}"
+        )));
+    }
+    Ok(deduped)
+}
+
+/// `POST /api/v1/images/batch-update` — updates visibility and/or expiration across up to 100 images.
+/// Missing and unauthorized IDs are both placed into `skipped_ids` to prevent enumeration.
+pub async fn batch_update_images(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    ext: axum::http::Extensions,
+    Json(req): Json<BatchUpdateImagesRequest>,
+) -> Response {
+    let trace_id = trace_id_from_ext(&ext);
+    let instance = "/api/v1/images/batch-update";
+    let client_ip = ext
+        .get::<ClientIp>()
+        .map(|c| c.0.to_string())
+        .unwrap_or_else(|| "unknown".to_string());
+
+    let auth = match require_auth_mut(&state, &headers, Permission::Upload, instance, &trace_id).await {
+        Ok(a) => a,
+        Err(err) => return err.into_response(),
+    };
+    let ids = match dedup_and_validate_batch_ids(&req.image_ids, "image_ids") {
+        Ok(v) => v,
+        Err(err) => return AppError::from_core(err, instance, trace_id).into_response(),
+    };
+    if req.visibility.is_none() && matches!(req.expiry, ExpiryUpdate::Unchanged) {
+        return AppError::from_core(
+            CoreError::InvalidRequest(
+                "at least one of visibility or expiry change must be specified".to_string(),
+            ),
+            instance,
+            trace_id,
+        )
+        .into_response();
+    }
+    if let Some(vis) = req.visibility
+        && !vis.is_mvp_db_supported()
+    {
+        return AppError::from_core(
+            CoreError::InvalidRequest("visibility 'unlisted' is not supported in MVP".to_string()),
+            instance,
+            trace_id,
+        )
+        .into_response();
+    }
+    if matches!(req.expiry, ExpiryUpdate::SetSeconds { seconds: 0 }) {
+        return AppError::from_core(
+            CoreError::InvalidRequest("expiry seconds must be > 0".to_string()),
+            instance,
+            trace_id,
+        )
+        .into_response();
+    }
+
+    let now_ms = now_utc_ms();
+    let expires_at = match req.expiry {
+        ExpiryUpdate::Unchanged => None,
+        ExpiryUpdate::Clear => Some(None),
+        ExpiryUpdate::SetSeconds { seconds } => {
+            Some(Some(now_ms.saturating_add((seconds as i64).saturating_mul(1_000))))
+        }
+    };
+
+    let mut succeeded_ids = Vec::with_capacity(ids.len());
+    let mut skipped_ids = Vec::new();
+    for short_id in &ids {
+        let existing = match state.repos.images.find_by_short_id(short_id.as_str()).await {
+            Ok(Some(it)) => it,
+            Ok(None) => {
+                skipped_ids.push(short_id.clone());
+                continue;
+            }
+            Err(err) => return AppError::from_core(err, instance, trace_id).into_response(),
+        };
+        if !auth.is_admin() && existing.owner_id != Some(auth.user.id) {
+            skipped_ids.push(short_id.clone());
+            continue;
+        }
+        let patch = UpdateImageRecord {
+            original_filename: None,
+            visibility: req.visibility,
+            state: None,
+            expires_at,
+        };
+        let updated = match state
+            .repos
+            .images
+            .update(existing.id, auth.owner_scope(), patch, now_ms)
+            .await
+        {
+            Ok(Some(img)) => img,
+            Ok(None) => {
+                skipped_ids.push(short_id.clone());
+                continue;
+            }
+            Err(err) => return AppError::from_core(err, instance, trace_id).into_response(),
+        };
+
+        state.caches.invalidate_public_meta(short_id.as_str()).await;
+        if updated.visibility != ImageVisibility::Public
+            && let Ok(Some(item)) = state
+                .repos
+                .images
+                .find_with_object_by_short_id(short_id.as_str())
+                .await
+        {
+            let variants = state
+                .repos
+                .image_variants
+                .list_by_object(item.object.id)
+                .await
+                .unwrap_or_default();
+            state
+                .caches
+                .invalidate_media_bytes(item.object.strategy_id, &item.object.object_key)
+                .await;
+            for v in &variants {
+                state
+                    .caches
+                    .invalidate_media_bytes(item.object.strategy_id, &v.object_key)
+                    .await;
+            }
+        }
+        succeeded_ids.push(short_id.clone());
+    }
+
+    let res = BatchOperationResponse {
+        requested: ids.len(),
+        succeeded: succeeded_ids.len(),
+        skipped: skipped_ids.len(),
+        succeeded_ids,
+        skipped_ids,
+    };
+    state
+        .record_audit(
+            Some(auth.user.id),
+            "image.batch_update",
+            Some("image"),
+            None,
+            Some(&client_ip),
+            serde_json::json!({
+                "requested": res.requested,
+                "succeeded": res.succeeded,
+                "skipped": res.skipped,
+                "visibility": req.visibility.map(|v| v.as_str()),
+                "expiry": req.expiry,
+                "succeeded_ids": res.succeeded_ids,
+            }),
+        )
+        .await;
+    Json(ApiResponse::ok("updated", res)).into_response()
+}
+
+/// `POST /api/v1/images/batch-delete` — atomically soft-deletes each accessible image,
+/// revokes share links, evicts caches, and wakes background object cleanup when needed.
+pub async fn batch_delete_images(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    ext: axum::http::Extensions,
+    Json(req): Json<BatchImageIdsRequest>,
+) -> Response {
+    let trace_id = trace_id_from_ext(&ext);
+    let instance = "/api/v1/images/batch-delete";
+    let client_ip = ext
+        .get::<ClientIp>()
+        .map(|c| c.0.to_string())
+        .unwrap_or_else(|| "unknown".to_string());
+
+    let auth = match require_auth_mut(&state, &headers, Permission::Delete, instance, &trace_id).await {
+        Ok(a) => a,
+        Err(err) => return err.into_response(),
+    };
+    let ids = match dedup_and_validate_batch_ids(&req.image_ids, "image_ids") {
+        Ok(v) => v,
+        Err(err) => return AppError::from_core(err, instance, trace_id).into_response(),
+    };
+
+    let now_ms = now_utc_ms();
+    let mut succeeded_ids = Vec::with_capacity(ids.len());
+    let mut skipped_ids = Vec::new();
+    let mut any_marked_deleting = false;
+
+    for short_id in &ids {
+        let item = match state
+            .repos
+            .images
+            .find_with_object_by_short_id(short_id.as_str())
+            .await
+        {
+            Ok(Some(it)) => it,
+            Ok(None) => {
+                skipped_ids.push(short_id.clone());
+                continue;
+            }
+            Err(err) => return AppError::from_core(err, instance, trace_id).into_response(),
+        };
+        if !auth.is_admin() && item.image.owner_id != Some(auth.user.id) {
+            skipped_ids.push(short_id.clone());
+            continue;
+        }
+        let variants = state
+            .repos
+            .image_variants
+            .list_by_object(item.object.id)
+            .await
+            .unwrap_or_default();
+
+        match state
+            .repos
+            .images
+            .soft_delete_and_release_object(item.image.id, auth.owner_scope(), now_ms)
+            .await
+        {
+            Ok(DeleteImageOutcome::Deleted {
+                object_id,
+                object_marked_deleting,
+                ..
+            }) => {
+                state.caches.invalidate_public_meta(short_id.as_str()).await;
+                state
+                    .caches
+                    .invalidate_media_bytes(item.object.strategy_id, &item.object.object_key)
+                    .await;
+                for v in &variants {
+                    state
+                        .caches
+                        .invalidate_media_bytes(item.object.strategy_id, &v.object_key)
+                        .await;
+                }
+                if object_marked_deleting {
+                    state.caches.invalidate_object_variants(object_id).await;
+                    any_marked_deleting = true;
+                }
+                succeeded_ids.push(short_id.clone());
+            }
+            Ok(DeleteImageOutcome::NotFoundOrInvalidState) => {
+                skipped_ids.push(short_id.clone());
+            }
+            Err(err) => return AppError::from_core(err, instance, trace_id).into_response(),
+        }
+    }
+
+    if any_marked_deleting {
+        state.job_notify.notify_one();
+    }
+
+    let res = BatchOperationResponse {
+        requested: ids.len(),
+        succeeded: succeeded_ids.len(),
+        skipped: skipped_ids.len(),
+        succeeded_ids,
+        skipped_ids,
+    };
+    state
+        .record_audit(
+            Some(auth.user.id),
+            "image.batch_delete",
+            Some("image"),
+            None,
+            Some(&client_ip),
+            serde_json::json!({
+                "requested": res.requested,
+                "succeeded": res.succeeded,
+                "skipped": res.skipped,
+                "succeeded_ids": res.succeeded_ids,
+            }),
+        )
+        .await;
+    Json(ApiResponse::ok("deleted", res)).into_response()
 }
 
 /// `DELETE /api/v1/images/by-token/{token}` — constant-time token hash verification and deletion.

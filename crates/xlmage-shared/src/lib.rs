@@ -16,13 +16,15 @@ pub use config::{
 };
 pub use dto::{
     AlbumDto, AlbumImageModifyRequest, ApiResponse, ApiTokenDto, AuditLogDto, AuthMeResponse,
-    CreateAlbumRequest, CreateApiTokenRequest, CreateRoleGroupRequest, CreateShareLinkRequest,
-    CreateStorageStrategyRequest, CreatedApiTokenResponse, CurrentUserDto, ExportRequest,
-    ExportResponse, ExportTarget, GroupStrategyBindingDto, HealthResponse, ImageDetailDto,
-    ImageLinksDto, ImageSort, ImageSummaryDto, ImageVariantDto, JobDto, ListImagesQuery,
-    LoginRequest, OEmbedResponse, PageQuery, PageResponse, PublicImageDto, PublicSettingsDto,
-    RegisterRequest, RoleGroupDto, SettingDto, SetupInitializeRequest, SetupInitializeResponse,
-    SetupStatusResponse, ShareLinkDto, StorageStrategyDto, StrategyTestResult, SystemSettings, UnlockShareRequest, UpdateAlbumRequest,
+    BatchAlbumIdsRequest, BatchImageIdsRequest, BatchOperationResponse, BatchUpdateAlbumsRequest,
+    BatchUpdateImagesRequest, CreateAlbumRequest, CreateApiTokenRequest, CreateRoleGroupRequest,
+    CreateShareLinkRequest, CreateStorageStrategyRequest, CreatedApiTokenResponse, CurrentUserDto,
+    ExpiryUpdate, ExportRequest, ExportResponse, ExportTarget, GroupStrategyBindingDto,
+    HealthResponse, ImageDetailDto, ImageLinksDto, ImageSort, ImageSummaryDto, ImageVariantDto,
+    JobDto, ListImagesQuery, LoginRequest, MAX_BATCH_IDS, OEmbedResponse, PageQuery, PageResponse,
+    PublicImageDto, PublicSettingsDto, RegisterRequest, RoleGroupDto, SettingDto,
+    SetupInitializeRequest, SetupInitializeResponse, SetupStatusResponse, ShareLinkDto,
+    StorageStrategyDto, StrategyTestResult, SystemSettings, UnlockShareRequest, UpdateAlbumRequest,
     UpdateImageRequest, UpdateRoleGroupRequest, UpdateSettingRequest, UpdateStorageStrategyRequest,
     UpdateUserRequest, UploadDataDto, UploadInstantRequest, UploadPrecheckRequest,
     UploadPrecheckResponse, UserDto,
@@ -245,5 +247,31 @@ mod tests {
         );
         assert_eq!(sanitize_display_filename("a\\b\\c\0d.jpg"), "cd.jpg");
         assert_eq!(sanitize_display_filename("..."), "image");
+    }
+
+    #[test]
+    fn batch_update_expiry_roundtrip() {
+        let sid = ShortId::parse("a9K2xP7mQ4nR").unwrap();
+
+        let default_req: BatchUpdateImagesRequest =
+            serde_json::from_str(r#"{"image_ids":["a9K2xP7mQ4nR"],"visibility":"private"}"#)
+                .unwrap();
+        assert_eq!(default_req.expiry, ExpiryUpdate::Unchanged);
+        assert_eq!(default_req.visibility, Some(ImageVisibility::Private));
+
+        for expiry in [
+            ExpiryUpdate::Unchanged,
+            ExpiryUpdate::Clear,
+            ExpiryUpdate::SetSeconds { seconds: 3600 },
+        ] {
+            let req = BatchUpdateImagesRequest {
+                image_ids: vec![sid.clone()],
+                visibility: None,
+                expiry,
+            };
+            let json = serde_json::to_string(&req).unwrap();
+            let back: BatchUpdateImagesRequest = serde_json::from_str(&json).unwrap();
+            assert_eq!(back, req);
+        }
     }
 }

@@ -142,6 +142,14 @@ fn doc_update_image() {}
 #[allow(dead_code)]
 fn doc_delete_image() {}
 
+#[utoipa::path(post, path = "/api/v1/images/batch-update", tag = "images", responses((status = 200, description = "Batch image update summary")))]
+#[allow(dead_code)]
+fn doc_batch_update_images() {}
+
+#[utoipa::path(post, path = "/api/v1/images/batch-delete", tag = "images", responses((status = 200, description = "Batch image delete summary")))]
+#[allow(dead_code)]
+fn doc_batch_delete_images() {}
+
 #[utoipa::path(delete, path = "/api/v1/images/by-token/{token}", tag = "images", params(("token" = String, Path, description = "Opaque deletion token")), responses((status = 200, description = "Image deleted"), (status = 404, description = "Not found", body = ProblemDetailsSchema)))]
 #[allow(dead_code)]
 fn doc_delete_by_token() {}
@@ -153,6 +161,18 @@ fn doc_list_albums() {}
 #[utoipa::path(post, path = "/api/v1/albums", tag = "albums", responses((status = 201, description = "Album created")))]
 #[allow(dead_code)]
 fn doc_create_album() {}
+
+#[utoipa::path(post, path = "/api/v1/albums/batch-update", tag = "albums", responses((status = 200, description = "Batch album update summary")))]
+#[allow(dead_code)]
+fn doc_batch_update_albums() {}
+
+#[utoipa::path(post, path = "/api/v1/albums/batch-delete", tag = "albums", responses((status = 200, description = "Batch album delete summary")))]
+#[allow(dead_code)]
+fn doc_batch_delete_albums() {}
+
+#[utoipa::path(post, path = "/api/v1/albums/{short_id}/images/remove", tag = "albums", params(("short_id" = String, Path, description = "Album short ID")), responses((status = 200, description = "Batch remove images from album summary")))]
+#[allow(dead_code)]
+fn doc_remove_album_images() {}
 
 #[utoipa::path(get, path = "/api/v1/shares", tag = "shares", responses((status = 200, description = "List share links")))]
 #[allow(dead_code)]
@@ -232,9 +252,14 @@ fn doc_admin_settings() {}
         doc_get_image,
         doc_update_image,
         doc_delete_image,
+        doc_batch_update_images,
+        doc_batch_delete_images,
         doc_delete_by_token,
         doc_list_albums,
         doc_create_album,
+        doc_batch_update_albums,
+        doc_batch_delete_albums,
+        doc_remove_album_images,
         doc_list_shares,
         doc_create_share,
         doc_revoke_share,

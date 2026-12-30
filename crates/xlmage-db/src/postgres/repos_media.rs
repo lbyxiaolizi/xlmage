@@ -476,6 +476,21 @@ impl AlbumRepo for PgAlbumRepo {
         Ok(res.rows_affected() > 0)
     }
 
+    async fn remove_images(&self, album_id: i64, image_ids: &[i64]) -> Result<u64, CoreError> {
+        if image_ids.is_empty() {
+            return Ok(0);
+        }
+        let res = sqlx::query(
+            "DELETE FROM album_images WHERE album_id = $1 AND image_id = ANY($2)",
+        )
+        .bind(album_id)
+        .bind(image_ids)
+        .execute(&self.pool)
+        .await
+        .map_err(map_sqlx_error)?;
+        Ok(res.rows_affected())
+    }
+
     async fn list_album_links(&self, album_id: i64) -> Result<Vec<AlbumImage>, CoreError> {
         let rows = sqlx::query(
             "SELECT album_id, image_id, sort_order, added_at

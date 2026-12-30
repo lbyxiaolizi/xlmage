@@ -1,5 +1,7 @@
 //! Album CRUD and image membership management (`/api/v1/albums/*`).
 
+use std::collections::HashSet;
+
 use axum::Json;
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
@@ -7,9 +9,12 @@ use axum::response::{IntoResponse, Response};
 use xlmage_core::security::generate_short_id;
 use xlmage_core::{CoreError, NewAlbum, Pagination, UpdateAlbum, now_utc_ms};
 use xlmage_shared::{
-    AlbumImageModifyRequest, ApiResponse, CreateAlbumRequest, DEFAULT_SHORT_ID_LEN, PageQuery,
-    PageResponse, Permission, ShortId, UpdateAlbumRequest,
+    AlbumImageModifyRequest, ApiResponse, BatchAlbumIdsRequest, BatchOperationResponse,
+    BatchUpdateAlbumsRequest, CreateAlbumRequest, DEFAULT_SHORT_ID_LEN, PageQuery, PageResponse,
+    Permission, ShortId, UpdateAlbumRequest,
 };
+
+use crate::api::images::dedup_and_validate_batch_ids;
 
 use crate::auth::{require_auth, require_auth_mut};
 use crate::error::{AppError, trace_id_from_ext};
@@ -329,8 +334,13 @@ pub async fn add_album_images(
         Err(err) => return AppError::from_core(err, instance, trace_id).into_response(),
     };
 
-    let mut image_ids = Vec::with_capacity(req.image_ids.len());
-    for sid in &req.image_ids {
+    let ids = match dedup_and_validate_batch_ids(&req.image_ids, "image_ids") {
+        Ok(v) => v,
+        Err(err) => return AppError::from_core(err, instance, trace_id).into_response(),
+    };
+
+    let mut image_ids = Vec::with_capacity(ids.len());
+    for sid in &ids {
         let img = match state.repos.images.find_by_short_id(sid.as_str()).await {
             Ok(Some(i)) => i,
             Ok(None) => {
@@ -364,6 +374,259 @@ pub async fn add_album_images(
         Err(err) => return AppError::from_core(err, instance, trace_id).into_response(),
     };
     Json(ApiResponse::ok("updated", serde_json::json!({ "added": added }))).into_response()
+}
+
+/// `POST /api/v1/albums/batch-update` — batch updates album visibility across up to 100 albums.
+pub async fn batch_update_albums(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    ext: axum::http::Extensions,
+    Json(req): Json<BatchUpdateAlbumsRequest>,
+) -> Response {
+    let trace_id = trace_id_from_ext(&ext);
+    let instance = "/api/v1/albums/batch-update";
+    let client_ip = ext
+        .get::<ClientIp>()
+        .map(|c| c.0.to_string())
+        .unwrap_or_else(|| "unknown".to_string());
+
+    let auth = match require_auth_mut(&state, &headers, Permission::ManageAlbums, instance, &trace_id).await {
+        Ok(a) => a,
+        Err(err) => return err.into_response(),
+    };
+    let ids = match dedup_and_validate_batch_ids(&req.album_ids, "album_ids") {
+        Ok(v) => v,
+        Err(err) => return AppError::from_core(err, instance, trace_id).into_response(),
+    };
+    let Some(visibility) = req.visibility else {
+        return AppError::from_core(
+            CoreError::InvalidRequest("visibility must be specified".to_string()),
+            instance,
+            trace_id,
+        )
+        .into_response();
+    };
+
+    let now_ms = now_utc_ms();
+    let mut succeeded_ids = Vec::with_capacity(ids.len());
+    let mut skipped_ids = Vec::new();
+    for short_id in &ids {
+        let album = match state.repos.albums.find_by_short_id(short_id.as_str()).await {
+            Ok(Some(a)) => a,
+            Ok(None) => {
+                skipped_ids.push(short_id.clone());
+                continue;
+            }
+            Err(err) => return AppError::from_core(err, instance, trace_id).into_response(),
+        };
+        if !auth.is_admin() && album.owner_id != auth.user.id {
+            skipped_ids.push(short_id.clone());
+            continue;
+        }
+        let patch = UpdateAlbum {
+            name: None,
+            description: None,
+            visibility: Some(visibility),
+        };
+        match state
+            .repos
+            .albums
+            .update(album.id, auth.owner_scope(), patch, now_ms)
+            .await
+        {
+            Ok(Some(_)) => succeeded_ids.push(short_id.clone()),
+            Ok(None) => skipped_ids.push(short_id.clone()),
+            Err(err) => return AppError::from_core(err, instance, trace_id).into_response(),
+        }
+    }
+
+    let res = BatchOperationResponse {
+        requested: ids.len(),
+        succeeded: succeeded_ids.len(),
+        skipped: skipped_ids.len(),
+        succeeded_ids,
+        skipped_ids,
+    };
+    state
+        .record_audit(
+            Some(auth.user.id),
+            "album.batch_update",
+            Some("album"),
+            None,
+            Some(&client_ip),
+            serde_json::json!({
+                "requested": res.requested,
+                "succeeded": res.succeeded,
+                "skipped": res.skipped,
+                "visibility": visibility.as_str(),
+                "succeeded_ids": res.succeeded_ids,
+            }),
+        )
+        .await;
+    Json(ApiResponse::ok("updated", res)).into_response()
+}
+
+/// `POST /api/v1/albums/batch-delete` — atomically deletes each accessible album and revokes shares.
+pub async fn batch_delete_albums(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    ext: axum::http::Extensions,
+    Json(req): Json<BatchAlbumIdsRequest>,
+) -> Response {
+    let trace_id = trace_id_from_ext(&ext);
+    let instance = "/api/v1/albums/batch-delete";
+    let client_ip = ext
+        .get::<ClientIp>()
+        .map(|c| c.0.to_string())
+        .unwrap_or_else(|| "unknown".to_string());
+
+    let auth = match require_auth_mut(&state, &headers, Permission::ManageAlbums, instance, &trace_id).await {
+        Ok(a) => a,
+        Err(err) => return err.into_response(),
+    };
+    let ids = match dedup_and_validate_batch_ids(&req.album_ids, "album_ids") {
+        Ok(v) => v,
+        Err(err) => return AppError::from_core(err, instance, trace_id).into_response(),
+    };
+
+    let now_ms = now_utc_ms();
+    let mut succeeded_ids = Vec::with_capacity(ids.len());
+    let mut skipped_ids = Vec::new();
+    for short_id in &ids {
+        let album = match state.repos.albums.find_by_short_id(short_id.as_str()).await {
+            Ok(Some(a)) => a,
+            Ok(None) => {
+                skipped_ids.push(short_id.clone());
+                continue;
+            }
+            Err(err) => return AppError::from_core(err, instance, trace_id).into_response(),
+        };
+        if !auth.is_admin() && album.owner_id != auth.user.id {
+            skipped_ids.push(short_id.clone());
+            continue;
+        }
+        match state
+            .repos
+            .albums
+            .delete_and_revoke_shares(album.id, auth.owner_scope(), now_ms)
+            .await
+        {
+            Ok(true) => succeeded_ids.push(short_id.clone()),
+            Ok(false) => skipped_ids.push(short_id.clone()),
+            Err(err) => return AppError::from_core(err, instance, trace_id).into_response(),
+        }
+    }
+
+    let res = BatchOperationResponse {
+        requested: ids.len(),
+        succeeded: succeeded_ids.len(),
+        skipped: skipped_ids.len(),
+        succeeded_ids,
+        skipped_ids,
+    };
+    state
+        .record_audit(
+            Some(auth.user.id),
+            "album.batch_delete",
+            Some("album"),
+            None,
+            Some(&client_ip),
+            serde_json::json!({
+                "requested": res.requested,
+                "succeeded": res.succeeded,
+                "skipped": res.skipped,
+                "succeeded_ids": res.succeeded_ids,
+            }),
+        )
+        .await;
+    Json(ApiResponse::ok("deleted", res)).into_response()
+}
+
+/// `POST /api/v1/albums/{short_id}/images/remove` — batch removes images from an album.
+pub async fn remove_album_images(
+    State(state): State<AppState>,
+    Path(raw_short_id): Path<String>,
+    headers: HeaderMap,
+    ext: axum::http::Extensions,
+    Json(req): Json<AlbumImageModifyRequest>,
+) -> Response {
+    let trace_id = trace_id_from_ext(&ext);
+    let instance = format!("/api/v1/albums/{raw_short_id}/images/remove");
+    let client_ip = ext
+        .get::<ClientIp>()
+        .map(|c| c.0.to_string())
+        .unwrap_or_else(|| "unknown".to_string());
+
+    let auth = match require_auth_mut(&state, &headers, Permission::ManageAlbums, &instance, &trace_id).await {
+        Ok(a) => a,
+        Err(err) => return err.into_response(),
+    };
+    let album = match load_owned_album(&state, &auth, &raw_short_id).await {
+        Ok(a) => a,
+        Err(err) => return AppError::from_core(err, instance, trace_id).into_response(),
+    };
+    let ids = match dedup_and_validate_batch_ids(&req.image_ids, "image_ids") {
+        Ok(v) => v,
+        Err(err) => return AppError::from_core(err, instance, trace_id).into_response(),
+    };
+
+    let linked: HashSet<i64> = match state.repos.albums.list_album_links(album.id).await {
+        Ok(links) => links.into_iter().map(|l| l.image_id).collect(),
+        Err(err) => return AppError::from_core(err, instance, trace_id).into_response(),
+    };
+
+    let mut to_remove_db_ids = Vec::with_capacity(ids.len());
+    let mut succeeded_ids = Vec::with_capacity(ids.len());
+    let mut skipped_ids = Vec::new();
+    for sid in &ids {
+        let img = match state.repos.images.find_by_short_id(sid.as_str()).await {
+            Ok(Some(i)) => i,
+            Ok(None) => {
+                skipped_ids.push(sid.clone());
+                continue;
+            }
+            Err(err) => return AppError::from_core(err, instance, trace_id).into_response(),
+        };
+        if (!auth.is_admin() && img.owner_id != Some(auth.user.id)) || !linked.contains(&img.id) {
+            skipped_ids.push(sid.clone());
+            continue;
+        }
+        to_remove_db_ids.push(img.id);
+        succeeded_ids.push(sid.clone());
+    }
+
+    if let Err(err) = state
+        .repos
+        .albums
+        .remove_images(album.id, &to_remove_db_ids)
+        .await
+    {
+        return AppError::from_core(err, instance, trace_id).into_response();
+    }
+
+    let res = BatchOperationResponse {
+        requested: ids.len(),
+        succeeded: succeeded_ids.len(),
+        skipped: skipped_ids.len(),
+        succeeded_ids,
+        skipped_ids,
+    };
+    state
+        .record_audit(
+            Some(auth.user.id),
+            "album.batch_remove_images",
+            Some("album"),
+            Some(album.short_id.as_str()),
+            Some(&client_ip),
+            serde_json::json!({
+                "requested": res.requested,
+                "succeeded": res.succeeded,
+                "skipped": res.skipped,
+                "succeeded_ids": res.succeeded_ids,
+            }),
+        )
+        .await;
+    Json(ApiResponse::ok("removed", res)).into_response()
 }
 
 /// `DELETE /api/v1/albums/{short_id}/images/{image_short_id}`

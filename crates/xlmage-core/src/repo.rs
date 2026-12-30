@@ -222,6 +222,8 @@ pub trait AlbumRepo: Send + Sync {
         now_ms: TimestampMs,
     ) -> Result<u64, CoreError>;
     async fn remove_image(&self, album_id: i64, image_id: i64) -> Result<bool, CoreError>;
+    /// Atomically removes multiple images from an album inside one transaction/statement.
+    async fn remove_images(&self, album_id: i64, image_ids: &[i64]) -> Result<u64, CoreError>;
     async fn list_album_links(&self, album_id: i64) -> Result<Vec<AlbumImage>, CoreError>;
     async fn list_album_ids_for_image(&self, image_id: i64) -> Result<Vec<i64>, CoreError>;
     async fn list_images(

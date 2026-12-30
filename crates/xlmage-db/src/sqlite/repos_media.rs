@@ -461,6 +461,25 @@ impl AlbumRepo for SqliteAlbumRepo {
         Ok(res.rows_affected() > 0)
     }
 
+    async fn remove_images(&self, album_id: i64, image_ids: &[i64]) -> Result<u64, CoreError> {
+        if image_ids.is_empty() {
+            return Ok(0);
+        }
+        let mut tx = begin_immediate(&self.write_pool).await?;
+        let mut removed = 0_u64;
+        for &image_id in image_ids {
+            let res = sqlx::query("DELETE FROM album_images WHERE album_id = ? AND image_id = ?")
+                .bind(album_id)
+                .bind(image_id)
+                .execute(&mut *tx)
+                .await
+                .map_err(map_sqlx_error)?;
+            removed += res.rows_affected();
+        }
+        tx.commit().await.map_err(map_sqlx_error)?;
+        Ok(removed)
+    }
+
     async fn list_album_links(&self, album_id: i64) -> Result<Vec<AlbumImage>, CoreError> {
         let rows = sqlx::query(
             "SELECT album_id, image_id, sort_order, added_at

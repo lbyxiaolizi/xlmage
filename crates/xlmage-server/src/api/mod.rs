@@ -56,6 +56,14 @@ pub fn build_api_router() -> Router<AppState> {
         )
         .route("/api/v1/images", get(images::list_images))
         .route(
+            "/api/v1/images/batch-update",
+            post(images::batch_update_images),
+        )
+        .route(
+            "/api/v1/images/batch-delete",
+            post(images::batch_delete_images),
+        )
+        .route(
             "/api/v1/images/{short_id}",
             get(images::get_image)
                 .patch(images::update_image)
@@ -67,6 +75,14 @@ pub fn build_api_router() -> Router<AppState> {
             get(albums::list_albums).post(albums::create_album),
         )
         .route(
+            "/api/v1/albums/batch-update",
+            post(albums::batch_update_albums),
+        )
+        .route(
+            "/api/v1/albums/batch-delete",
+            post(albums::batch_delete_albums),
+        )
+        .route(
             "/api/v1/albums/{short_id}",
             get(albums::get_album)
                 .patch(albums::update_album)
@@ -75,6 +91,10 @@ pub fn build_api_router() -> Router<AppState> {
         .route(
             "/api/v1/albums/{short_id}/images",
             get(albums::list_album_images).post(albums::add_album_images),
+        )
+        .route(
+            "/api/v1/albums/{short_id}/images/remove",
+            post(albums::remove_album_images),
         )
         .route(
             "/api/v1/albums/{short_id}/images/{image_short_id}",

@@ -813,6 +813,21 @@ pub async fn run_full_contract_suite(db: Arc<dyn Database>) {
     assert_eq!(db.albums().count_images(album.id).await.unwrap(), 2);
     assert_eq!(db.albums().list_album_links(album.id).await.unwrap().len(), 2);
     assert_eq!(db.albums().list_album_ids_for_image(img_1.id).await.unwrap(), vec![album.id]);
+    assert_eq!(db.albums().remove_images(album.id, &[]).await.unwrap(), 0);
+    assert_eq!(
+        db.albums().remove_images(album.id, &[img_1.id, 999_999]).await.unwrap(),
+        1
+    );
+    assert_eq!(db.albums().count_images(album.id).await.unwrap(), 1);
+    assert_eq!(
+        db.albums().remove_images(album.id, &[img_1.id]).await.unwrap(),
+        0
+    );
+    assert_eq!(
+        db.albums().add_images(album.id, &[img_1.id], base_now + 71).await.unwrap(),
+        1
+    );
+    assert_eq!(db.albums().count_images(album.id).await.unwrap(), 2);
     assert_eq!(
         db.albums().list_images(album.id, Pagination::new(10, 0)).await.unwrap().total,
         2
