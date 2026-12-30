@@ -1,13 +1,15 @@
-//! `/admin/images` — Image gallery with filters, pagination, and detail/edit/share/delete drawer.
+//! `/admin/images` — Image gallery with filters, pagination, batch editing, and detail drawer.
 
+use std::collections::BTreeSet;
 use std::str::FromStr;
 
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 use leptos_router::hooks::use_query_map;
 use xlmage_shared::{
-    AlbumDto, AlbumImageModifyRequest, CreateShareLinkRequest, ImageDetailDto, ImageState,
-    ImageSummaryDto, ImageVisibility, PageResponse, ShareTargetType, ShortId, UpdateImageRequest,
+    AlbumDto, AlbumImageModifyRequest, BatchImageIdsRequest, BatchUpdateImagesRequest,
+    CreateShareLinkRequest, ExpiryUpdate, ImageDetailDto, ImageState, ImageSummaryDto,
+    ImageVisibility, PageResponse, ShareTargetType, ShortId, UpdateImageRequest,
 };
 
 use crate::api::{self, ImageListParams};
@@ -15,9 +17,32 @@ use crate::i18n::{pick, pick_untracked, t, use_i18n};
 use crate::js;
 use crate::state::{ToastKind, use_app_state};
 use crate::util::{
-    bind_escape_close, copy_with_toast, format_bytes, format_dimensions, image_state_badge_class,
-    opt_nonempty, parse_positive_u64, short_opt_time, short_time, visibility_badge_class,
+    bind_escape_close, copy_with_toast, format_batch_image_links, format_bytes, format_dimensions,
+    image_state_badge_class, opt_nonempty, parse_positive_u64, short_opt_time, short_time,
+    visibility_badge_class,
 };
+
+fn selected_short_ids(selected: &BTreeSet<String>) -> Vec<ShortId> {
+    selected
+        .iter()
+        .filter_map(|id| ShortId::parse(id).ok())
+        .collect()
+}
+
+fn format_batch_toast(verb_zh: &str, verb_en: &str, succeeded: usize, skipped: usize) -> String {
+    let en = !pick_untracked("", "1").is_empty();
+    if en {
+        if skipped > 0 {
+            format!("{verb_en} {succeeded} (skipped {skipped})")
+        } else {
+            format!("{verb_en} {succeeded}")
+        }
+    } else if skipped > 0 {
+        format!("{verb_zh} {succeeded} 项（跳过 {skipped}）")
+    } else {
+        format!("{verb_zh} {succeeded} 项")
+    }
+}
 
 #[component]
 pub fn ImagesPage() -> impl IntoView {
@@ -36,6 +61,14 @@ pub fn ImagesPage() -> impl IntoView {
     let albums = RwSignal::new(Vec::<AlbumDto>::new());
     let loading = RwSignal::new(false);
     let reload_tick = RwSignal::new(0u32);
+
+    // Batch edit state.
+    let batch_mode = RwSignal::new(false);
+    let selected_ids = RwSignal::new(BTreeSet::<String>::new());
+    let batch_busy = RwSignal::new(false);
+    let batch_visibility = RwSignal::new(String::new());
+    let batch_ttl = RwSignal::new(String::new());
+    let batch_album_id = RwSignal::new(String::new());
 
     // Detail drawer state.
     let selected = RwSignal::new(Option::<ImageDetailDto>::None);
@@ -69,7 +102,20 @@ pub fn ImagesPage() -> impl IntoView {
         }
     });
 
+    // Clear selection whenever pagination or filters change so off-page items are never modified.
     Effect::new(move |_| {
+        let _ = (
+            page_num.get(),
+            vis_filter.get(),
+            state_filter.get(),
+            album_filter.get(),
+            applied_keyword.get(),
+        );
+        selected_ids.set(BTreeSet::new());
+    });
+
+    Effect::new(move |_| {
+        let _tick = reload_tick.get();
         spawn_local(async move {
             if let Ok(page) = api::list_albums(1, 100).await {
                 let _ = albums.try_set(page.items);
@@ -125,6 +171,201 @@ pub fn ImagesPage() -> impl IntoView {
         });
     };
 
+    let toggle_select = move |id: String| {
+        selected_ids.update(|set| {
+            if !set.remove(&id) {
+                set.insert(id);
+            }
+        });
+    };
+
+    let select_all_page = move |_| {
+        if let Some(page) = data.get_untracked() {
+            let all: BTreeSet<String> = page.items.into_iter().map(|i| i.id.to_string()).collect();
+            selected_ids.set(all);
+        }
+    };
+
+    let clear_selection = move |_| {
+        selected_ids.set(BTreeSet::new());
+    };
+
+    let apply_batch_edit = move |_| {
+        if batch_busy.get_untracked() {
+            return;
+        }
+        let ids = selected_short_ids(&selected_ids.get_untracked());
+        if ids.is_empty() {
+            return;
+        }
+        let vis = ImageVisibility::from_str(&batch_visibility.get_untracked()).ok();
+        let expiry = match batch_ttl.get_untracked().as_str() {
+            "" => ExpiryUpdate::Unchanged,
+            "clear" => ExpiryUpdate::Clear,
+            raw => match parse_positive_u64(raw) {
+                Some(seconds) => ExpiryUpdate::SetSeconds { seconds },
+                None => ExpiryUpdate::Unchanged,
+            },
+        };
+        if vis.is_none() && matches!(expiry, ExpiryUpdate::Unchanged) {
+            state.toast(
+                ToastKind::Warning,
+                pick_untracked("请先选择要修改的可见性或过期策略", "Select visibility or TTL change first"),
+            );
+            return;
+        }
+        let Some(csrf) = state.csrf_token() else {
+            return;
+        };
+        batch_busy.set(true);
+        let req = BatchUpdateImagesRequest {
+            image_ids: ids,
+            visibility: vis,
+            expiry,
+        };
+        spawn_local(async move {
+            let res = api::batch_update_images(&req, &csrf).await;
+            let _ = batch_busy.try_set(false);
+            match res {
+                Ok(out) => {
+                    let msg = format_batch_toast("已更新", "Updated", out.succeeded, out.skipped);
+                    let _ = selected_ids.try_set(BTreeSet::new());
+                    let _ = batch_visibility.try_set(String::new());
+                    let _ = batch_ttl.try_set(String::new());
+                    let _ = reload_tick.try_update(|v| *v = v.wrapping_add(1));
+                    state.toast(ToastKind::Success, msg);
+                }
+                Err(err) => state.handle_api_error(&err),
+            }
+        });
+    };
+
+    let apply_batch_add_album = move |_| {
+        if batch_busy.get_untracked() {
+            return;
+        }
+        let ids = selected_short_ids(&selected_ids.get_untracked());
+        let Ok(alb_id) = ShortId::parse(batch_album_id.get_untracked().trim()) else {
+            state.toast(ToastKind::Warning, pick_untracked("请先选择目标相册", "Select a target album"));
+            return;
+        };
+        if ids.is_empty() {
+            return;
+        }
+        let Some(csrf) = state.csrf_token() else {
+            return;
+        };
+        batch_busy.set(true);
+        let req = AlbumImageModifyRequest { image_ids: ids };
+        spawn_local(async move {
+            let res = api::add_album_images(alb_id.as_str(), &req, &csrf).await;
+            let _ = batch_busy.try_set(false);
+            match res {
+                Ok(val) => {
+                    let added = val.get("added").and_then(|v| v.as_u64()).unwrap_or(0);
+                    let _ = selected_ids.try_set(BTreeSet::new());
+                    let _ = reload_tick.try_update(|v| *v = v.wrapping_add(1));
+                    let msg = if !pick_untracked("", "1").is_empty() {
+                        format!("Added to album ({added} new)")
+                    } else {
+                        format!("已加入相册（新增 {added} 张）")
+                    };
+                    state.toast(ToastKind::Success, msg);
+                }
+                Err(err) => state.handle_api_error(&err),
+            }
+        });
+    };
+
+    let apply_batch_remove_album = move |_| {
+        if batch_busy.get_untracked() {
+            return;
+        }
+        let ids = selected_short_ids(&selected_ids.get_untracked());
+        let Ok(alb_id) = ShortId::parse(batch_album_id.get_untracked().trim()) else {
+            state.toast(ToastKind::Warning, pick_untracked("请先选择目标相册", "Select a target album"));
+            return;
+        };
+        if ids.is_empty() {
+            return;
+        }
+        let Some(csrf) = state.csrf_token() else {
+            return;
+        };
+        batch_busy.set(true);
+        let req = AlbumImageModifyRequest { image_ids: ids };
+        spawn_local(async move {
+            let res = api::remove_album_images(alb_id.as_str(), &req, &csrf).await;
+            let _ = batch_busy.try_set(false);
+            match res {
+                Ok(out) => {
+                    let msg = format_batch_toast("已移出相册", "Removed from album", out.succeeded, out.skipped);
+                    let _ = selected_ids.try_set(BTreeSet::new());
+                    let _ = reload_tick.try_update(|v| *v = v.wrapping_add(1));
+                    state.toast(ToastKind::Success, msg);
+                }
+                Err(err) => state.handle_api_error(&err),
+            }
+        });
+    };
+
+    let copy_selected_links = move |markdown: bool| {
+        let Some(page) = data.get_untracked() else {
+            return;
+        };
+        let sel = selected_ids.get_untracked();
+        let text = format_batch_image_links(&page.items, &sel, markdown);
+        if text.is_empty() {
+            return;
+        }
+        copy_with_toast(
+            state,
+            text,
+            if markdown {
+                pick_untracked("已复制 Markdown 链接", "Copied Markdown links")
+            } else {
+                pick_untracked("已复制直链", "Copied URLs")
+            },
+            pick_untracked("复制失败", "Copy failed"),
+        );
+    };
+
+    let apply_batch_delete = move |_| {
+        if batch_busy.get_untracked() {
+            return;
+        }
+        let ids = selected_short_ids(&selected_ids.get_untracked());
+        if ids.is_empty() {
+            return;
+        }
+        let prompt = if !pick_untracked("", "1").is_empty() {
+            format!("Delete {} selected images? Linked share links will be revoked.", ids.len())
+        } else {
+            format!("确认删除选中的 {} 张图片？关联分享链接将立即撤销。", ids.len())
+        };
+        if !js::confirm(&prompt) {
+            return;
+        }
+        let Some(csrf) = state.csrf_token() else {
+            return;
+        };
+        batch_busy.set(true);
+        let req = BatchImageIdsRequest { image_ids: ids };
+        spawn_local(async move {
+            let res = api::batch_delete_images(&req, &csrf).await;
+            let _ = batch_busy.try_set(false);
+            match res {
+                Ok(out) => {
+                    let msg = format_batch_toast("已删除", "Deleted", out.succeeded, out.skipped);
+                    let _ = selected_ids.try_set(BTreeSet::new());
+                    let _ = reload_tick.try_update(|v| *v = v.wrapping_add(1));
+                    state.toast(ToastKind::Success, msg);
+                }
+                Err(err) => state.handle_api_error(&err),
+            }
+        });
+    };
+
     let save_edit = move |ev: leptos::ev::SubmitEvent| {
         ev.prevent_default();
         let Some(detail) = selected.get_untracked() else {
@@ -137,7 +378,6 @@ pub fn ImagesPage() -> impl IntoView {
         let req = UpdateImageRequest {
             visibility: vis,
             original_filename: opt_nonempty(edit_filename.get_untracked()),
-            // Note: MVP backend serde deserializes `null` as `None` (unchanged); only send positive TTL.
             expires_in_seconds: parse_positive_u64(&edit_ttl.get_untracked()).map(Some),
         };
         let id = detail.id.to_string();
@@ -253,9 +493,24 @@ pub fn ImagesPage() -> impl IntoView {
                     {move || data.get().map(|p| format!("{} {}", p.total, pick("张图片", "images"))).unwrap_or_default()}
                 </p>
             </div>
-            <button type="button" class="btn btn-sm" on:click=move |_| reload_tick.update(|v| *v = v.wrapping_add(1))>
-                {move || t!(i18n, refresh)}
-            </button>
+            <div class="btn-group">
+                <button
+                    type="button"
+                    class=move || if batch_mode.get() { "btn btn-sm btn-primary" } else { "btn btn-sm" }
+                    on:click=move |_| {
+                        let next = !batch_mode.get_untracked();
+                        batch_mode.set(next);
+                        if !next {
+                            selected_ids.set(BTreeSet::new());
+                        }
+                    }
+                >
+                    {move || if batch_mode.get() { pick("退出批量", "Exit batch") } else { pick("批量管理", "Batch edit") }}
+                </button>
+                <button type="button" class="btn btn-sm" on:click=move |_| reload_tick.update(|v| *v = v.wrapping_add(1))>
+                    {move || t!(i18n, refresh)}
+                </button>
+            </div>
         </div>
 
         <form class="toolbar" on:submit=on_search>
@@ -297,7 +552,9 @@ pub fn ImagesPage() -> impl IntoView {
                 class="select"
                 prop:value=move || album_filter.get()
                 on:change=move |ev| {
-                    album_filter.set(event_target_value(&ev));
+                    let next = event_target_value(&ev);
+                    album_filter.set(next.clone());
+                    batch_album_id.set(next);
                     page_num.set(1);
                 }
             >
@@ -312,6 +569,119 @@ pub fn ImagesPage() -> impl IntoView {
             </select>
             <button type="submit" class="btn btn-primary btn-sm">{move || t!(i18n, search)}</button>
         </form>
+
+        <Show when=move || batch_mode.get() || !selected_ids.get().is_empty()>
+            <div class="batch-bar">
+                <div class="batch-bar-group">
+                    <span class="batch-count">
+                        {move || format!("{} {}", pick("已选", "Selected"), selected_ids.get().len())}
+                    </span>
+                    <button type="button" class="btn btn-sm" on:click=select_all_page>
+                        {move || pick("全选本页", "Select page")}
+                    </button>
+                    <button
+                        type="button"
+                        class="btn btn-sm"
+                        disabled=move || selected_ids.get().is_empty()
+                        on:click=clear_selection
+                    >
+                        {move || pick("清空", "Clear")}
+                    </button>
+                </div>
+
+                <div class="batch-bar-group">
+                    <select
+                        class="select"
+                        prop:value=move || batch_visibility.get()
+                        on:change=move |ev| batch_visibility.set(event_target_value(&ev))
+                    >
+                        <option value="">{move || pick("可见性不变", "Visibility: keep")}</option>
+                        <option value="public">{move || t!(i18n, public)}</option>
+                        <option value="private">{move || t!(i18n, private)}</option>
+                    </select>
+                    <select
+                        class="select"
+                        prop:value=move || batch_ttl.get()
+                        on:change=move |ev| batch_ttl.set(event_target_value(&ev))
+                    >
+                        <option value="">{move || pick("TTL 不变", "TTL: keep")}</option>
+                        <option value="clear">{move || pick("清除过期", "Clear expiry")}</option>
+                        <option value="3600">{move || pick("1 小时", "1 hour")}</option>
+                        <option value="86400">{move || pick("1 天", "1 day")}</option>
+                        <option value="604800">{move || pick("7 天", "7 days")}</option>
+                        <option value="2592000">{move || pick("30 天", "30 days")}</option>
+                    </select>
+                    <button
+                        type="button"
+                        class="btn btn-sm btn-primary"
+                        disabled=move || batch_busy.get() || selected_ids.get().is_empty()
+                        on:click=apply_batch_edit
+                    >
+                        {move || pick("应用编辑", "Apply")}
+                    </button>
+                </div>
+
+                <div class="batch-bar-group">
+                    <select
+                        class="select"
+                        prop:value=move || batch_album_id.get()
+                        on:change=move |ev| batch_album_id.set(event_target_value(&ev))
+                    >
+                        <option value="">{move || pick("选择相册…", "Select album…")}</option>
+                        <For
+                            each=move || albums.get()
+                            key=|a| a.id.to_string()
+                            children=move |alb| {
+                                view! { <option value=alb.id.to_string()>{alb.name}</option> }
+                            }
+                        />
+                    </select>
+                    <button
+                        type="button"
+                        class="btn btn-sm"
+                        disabled=move || batch_busy.get() || selected_ids.get().is_empty()
+                        on:click=apply_batch_add_album
+                    >
+                        {move || pick("加入相册", "Add to album")}
+                    </button>
+                    <button
+                        type="button"
+                        class="btn btn-sm"
+                        disabled=move || batch_busy.get() || selected_ids.get().is_empty()
+                        on:click=apply_batch_remove_album
+                    >
+                        {move || pick("移出相册", "Remove from album")}
+                    </button>
+                </div>
+
+                <div class="batch-bar-group">
+                    <button
+                        type="button"
+                        class="btn btn-sm"
+                        disabled=move || selected_ids.get().is_empty()
+                        on:click=move |_| copy_selected_links(false)
+                    >
+                        {move || pick("复制直链", "Copy URLs")}
+                    </button>
+                    <button
+                        type="button"
+                        class="btn btn-sm"
+                        disabled=move || selected_ids.get().is_empty()
+                        on:click=move |_| copy_selected_links(true)
+                    >
+                        {move || pick("复制 MD", "Copy MD")}
+                    </button>
+                    <button
+                        type="button"
+                        class="btn btn-sm btn-danger"
+                        disabled=move || batch_busy.get() || selected_ids.get().is_empty()
+                        on:click=apply_batch_delete
+                    >
+                        {move || pick("批量删除", "Delete selected")}
+                    </button>
+                </div>
+            </div>
+        </Show>
 
         <Show when=move || loading.get() && data.get().is_none()>
             <div class="loading-center">{move || t!(i18n, loading)}</div>
@@ -331,13 +701,33 @@ pub fn ImagesPage() -> impl IntoView {
                     <div class="image-grid">
                         {page.items.into_iter().map(|img| {
                             let id = img.id.to_string();
-                            let id_click = id.clone();
+                            let id_card = id.clone();
+                            let id_chk = id.clone();
+                            let id_sel = id.clone();
+                            let id_checked = id.clone();
                             let thumb = img.thumbnail_url.clone();
                             let fname = img.filename.clone();
                             let vis_cls = visibility_badge_class(img.visibility);
                             let st_cls = image_state_badge_class(img.state);
                             view! {
-                                <div class="image-card" on:click=move |_| open_detail(id_click.clone())>
+                                <div
+                                    class=move || if selected_ids.get().contains(&id_sel) { "image-card image-card-selected" } else { "image-card" }
+                                    on:click=move |_| {
+                                        if batch_mode.get_untracked() {
+                                            toggle_select(id_card.clone());
+                                        } else {
+                                            open_detail(id_card.clone());
+                                        }
+                                    }
+                                >
+                                    <label class="card-select-box" on:click=move |ev| ev.stop_propagation()>
+                                        <input
+                                            type="checkbox"
+                                            aria-label=fname.clone()
+                                            prop:checked=move || selected_ids.get().contains(&id_checked)
+                                            on:change=move |_| toggle_select(id_chk.clone())
+                                        />
+                                    </label>
                                     <div class="image-card-badges">
                                         <span class=vis_cls>{img.visibility.as_str()}</span>
                                         {(img.state != ImageState::Active).then(|| view! {

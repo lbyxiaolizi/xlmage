@@ -1,7 +1,9 @@
 //! Shared formatting, URL, and copy helper utilities.
 
+use std::collections::{BTreeSet, HashSet};
+
 use leptos::prelude::*;
-use xlmage_shared::{ImageState, ImageVisibility, JobState};
+use xlmage_shared::{ImageState, ImageSummaryDto, ImageVisibility, JobState, ShortId};
 
 use crate::js;
 use crate::state::{AppState, ToastKind};
@@ -183,5 +185,104 @@ pub fn abs_url(path_or_url: &str) -> String {
         } else {
             format!("{origin}/{path_or_url}")
         }
+    }
+}
+
+/// Parses one or more image/album `ShortId`s separated by commas (ASCII/Chinese), whitespace, or newlines,
+/// deduplicating while preserving first-seen order.
+pub fn parse_short_id_list(input: &str) -> Result<Vec<ShortId>, String> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for raw in input.split(|c: char| c == ',' || c == '，' || c.is_whitespace()) {
+        let token = raw.trim();
+        if token.is_empty() {
+            continue;
+        }
+        let sid = ShortId::parse(token)
+            .map_err(|_| format!("Invalid ID: {token}"))?;
+        if seen.insert(sid.as_str().to_string()) {
+            out.push(sid);
+        }
+    }
+    if out.is_empty() {
+        return Err("At least one valid ID is required".to_string());
+    }
+    Ok(out)
+}
+
+/// Formats newline-separated direct URLs or Markdown image links for selected items in page order.
+pub fn format_batch_image_links(
+    items: &[ImageSummaryDto],
+    selected: &BTreeSet<String>,
+    markdown: bool,
+) -> String {
+    items
+        .iter()
+        .filter(|img| selected.contains(img.id.as_str()))
+        .map(|img| {
+            if markdown {
+                let alt = img.filename.replace(['[', ']', '\r', '\n'], "");
+                format!("![{alt}]({})", img.url)
+            } else {
+                img.url.clone()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_image(id: &str, filename: &str, url: &str) -> ImageSummaryDto {
+        ImageSummaryDto {
+            id: ShortId::parse(id).unwrap(),
+            filename: filename.to_string(),
+            mime: "image/png".to_string(),
+            size: 123,
+            width: Some(10),
+            height: Some(10),
+            is_animated: false,
+            visibility: ImageVisibility::Public,
+            state: ImageState::Active,
+            url: url.to_string(),
+            viewer_url: format!("https://example.com/i/{id}"),
+            thumbnail_url: format!("https://example.com/r/{id}/thumb"),
+            medium_url: format!("https://example.com/r/{id}/medium"),
+            expires_at: None,
+            created_at: "2026-01-01T00:00:00.000Z".to_string(),
+        }
+    }
+
+    #[test]
+    fn parse_short_id_list_splits_and_deduplicates() {
+        let parsed =
+            parse_short_id_list("a9K2xP7mQ4nR, b8L3yQ6nR5pS，a9K2xP7mQ4nR\n c7M4zR5pS6qT  ").unwrap();
+        let strs: Vec<&str> = parsed.iter().map(|s| s.as_str()).collect();
+        assert_eq!(strs, vec!["a9K2xP7mQ4nR", "b8L3yQ6nR5pS", "c7M4zR5pS6qT"]);
+        assert!(parse_short_id_list(" , \n ").is_err());
+        assert!(parse_short_id_list("a9K2xP7mQ4nR bad!").is_err());
+    }
+
+    #[test]
+    fn format_batch_image_links_preserves_order_and_escapes_alt() {
+        let items = vec![
+            sample_image("a9K2xP7mQ4nR", "a[1].png", "https://example.com/r/a9K2xP7mQ4nR"),
+            sample_image("b8L3yQ6nR5pS", "b.png", "https://example.com/r/b8L3yQ6nR5pS"),
+            sample_image("c7M4zR5pS6qT", "c.png", "https://example.com/r/c7M4zR5pS6qT"),
+        ];
+        let mut selected = BTreeSet::new();
+        selected.insert("c7M4zR5pS6qT".to_string());
+        selected.insert("a9K2xP7mQ4nR".to_string());
+
+        assert_eq!(
+            format_batch_image_links(&items, &selected, false),
+            "https://example.com/r/a9K2xP7mQ4nR\nhttps://example.com/r/c7M4zR5pS6qT"
+        );
+        assert_eq!(
+            format_batch_image_links(&items, &selected, true),
+            "![a1.png](https://example.com/r/a9K2xP7mQ4nR)\n![c.png](https://example.com/r/c7M4zR5pS6qT)"
+        );
     }
 }

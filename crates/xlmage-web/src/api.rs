@@ -3,7 +3,8 @@
 use serde::{Serialize, de::DeserializeOwned};
 use xlmage_shared::{
     AlbumDto, AlbumImageModifyRequest, ApiErrorCode, ApiResponse, ApiTokenDto, AuditLogDto,
-    AuthMeResponse, CreateAlbumRequest, CreateApiTokenRequest, CreateRoleGroupRequest,
+    AuthMeResponse, BatchAlbumIdsRequest, BatchImageIdsRequest, BatchOperationResponse,
+    BatchUpdateAlbumsRequest, BatchUpdateImagesRequest, CreateAlbumRequest, CreateApiTokenRequest, CreateRoleGroupRequest,
     CreateShareLinkRequest, CreateStorageStrategyRequest, CreatedApiTokenResponse, ExportRequest,
     ExportResponse, GroupStrategyBindingDto, ImageDetailDto, ImageSort, ImageState,
     ImageSummaryDto, ImageVisibility, JobDto, JobState, JobType, LoginRequest, PageResponse,
@@ -270,6 +271,20 @@ pub async fn delete_image(short_id: &str, csrf: &str) -> Result<serde_json::Valu
     .await
 }
 
+pub async fn batch_update_images(
+    req: &BatchUpdateImagesRequest,
+    csrf: &str,
+) -> Result<BatchOperationResponse, ApiError> {
+    post("/api/v1/images/batch-update", req, Some(csrf)).await
+}
+
+pub async fn batch_delete_images(
+    req: &BatchImageIdsRequest,
+    csrf: &str,
+) -> Result<BatchOperationResponse, ApiError> {
+    post("/api/v1/images/batch-delete", req, Some(csrf)).await
+}
+
 pub async fn delete_image_by_token(token: &str) -> Result<serde_json::Value, ApiError> {
     delete_req(
         &format!("/api/v1/images/by-token/{}", encode_uri_component(token)),
@@ -392,6 +407,36 @@ pub async fn remove_album_image(
             encode_uri_component(album_short_id),
             encode_uri_component(image_short_id)
         ),
+        Some(csrf),
+    )
+    .await
+}
+
+pub async fn batch_update_albums(
+    req: &BatchUpdateAlbumsRequest,
+    csrf: &str,
+) -> Result<BatchOperationResponse, ApiError> {
+    post("/api/v1/albums/batch-update", req, Some(csrf)).await
+}
+
+pub async fn batch_delete_albums(
+    req: &BatchAlbumIdsRequest,
+    csrf: &str,
+) -> Result<BatchOperationResponse, ApiError> {
+    post("/api/v1/albums/batch-delete", req, Some(csrf)).await
+}
+
+pub async fn remove_album_images(
+    album_short_id: &str,
+    req: &AlbumImageModifyRequest,
+    csrf: &str,
+) -> Result<BatchOperationResponse, ApiError> {
+    post(
+        &format!(
+            "/api/v1/albums/{}/images/remove",
+            encode_uri_component(album_short_id)
+        ),
+        req,
         Some(csrf),
     )
     .await
