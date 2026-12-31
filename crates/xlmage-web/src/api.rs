@@ -309,6 +309,21 @@ pub async fn batch_delete_images(
     post("/api/v1/images/batch-delete", req, Some(csrf)).await
 }
 
+pub async fn restore_image(short_id: &str, csrf: &str) -> Result<serde_json::Value, ApiError> {
+    post_empty(
+        &format!("/api/v1/images/{}/restore", encode_uri_component(short_id)),
+        Some(csrf),
+    )
+    .await
+}
+
+pub async fn batch_restore_images(
+    req: &BatchImageIdsRequest,
+    csrf: &str,
+) -> Result<BatchOperationResponse, ApiError> {
+    post("/api/v1/images/batch-restore", req, Some(csrf)).await
+}
+
 pub async fn delete_image_by_token(token: &str) -> Result<serde_json::Value, ApiError> {
     delete_req(
         &format!("/api/v1/images/by-token/{}", encode_uri_component(token)),

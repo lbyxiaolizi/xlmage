@@ -74,6 +74,8 @@ pub fn ImagesPage() -> impl IntoView {
     let selected = RwSignal::new(Option::<ImageDetailDto>::None);
     let drawer_open = RwSignal::new(false);
     let drawer_loading = RwSignal::new(false);
+    let drawer_error = RwSignal::new(Option::<String>::None);
+    let restore_busy = RwSignal::new(false);
     let edit_filename = RwSignal::new(String::new());
     let edit_visibility = RwSignal::new("public".to_string());
     let edit_ttl = RwSignal::new(String::new());
@@ -149,6 +151,8 @@ pub fn ImagesPage() -> impl IntoView {
     let open_detail = move |short_id: String| {
         drawer_open.set(true);
         drawer_loading.set(true);
+        drawer_error.set(None);
+        restore_busy.set(false);
         selected.set(None);
         created_share_url.set(None);
         share_password.set(String::new());
@@ -366,6 +370,34 @@ pub fn ImagesPage() -> impl IntoView {
         });
     };
 
+    let apply_batch_restore = move |_| {
+        if batch_busy.get_untracked() {
+            return;
+        }
+        let ids = selected_short_ids(&selected_ids.get_untracked());
+        if ids.is_empty() {
+            return;
+        }
+        let Some(csrf) = state.csrf_token() else {
+            return;
+        };
+        batch_busy.set(true);
+        let req = BatchImageIdsRequest { image_ids: ids };
+        spawn_local(async move {
+            let res = api::batch_restore_images(&req, &csrf).await;
+            let _ = batch_busy.try_set(false);
+            match res {
+                Ok(out) => {
+                    let msg = format_batch_toast("已恢复", "Restored", out.succeeded, out.skipped);
+                    let _ = selected_ids.try_set(BTreeSet::new());
+                    let _ = reload_tick.try_update(|v| *v = v.wrapping_add(1));
+                    state.toast(ToastKind::Success, msg);
+                }
+                Err(err) => state.handle_api_error(&err),
+            }
+        });
+    };
+
     let save_edit = move |ev: leptos::ev::SubmitEvent| {
         ev.prevent_default();
         let Some(detail) = selected.get_untracked() else {
@@ -465,11 +497,62 @@ pub fn ImagesPage() -> impl IntoView {
             match api::delete_image(&id, &csrf).await {
                 Ok(_) => {
                     let _ = drawer_open.try_set(false);
+                    let _ = drawer_error.try_set(None);
                     let _ = selected.try_set(None);
                     let _ = reload_tick.try_update(|v| *v = v.wrapping_add(1));
                     state.toast(ToastKind::Success, pick_untracked("图片已删除", "Image deleted"));
                 }
                 Err(err) => state.handle_api_error(&err),
+            }
+        });
+    };
+
+    let restore_current = move |_| {
+        if restore_busy.get_untracked() {
+            return;
+        }
+        let Some(detail) = selected.get_untracked() else {
+            return;
+        };
+        let Some(csrf) = state.csrf_token() else {
+            return;
+        };
+        restore_busy.set(true);
+        drawer_error.set(None);
+        let id = detail.id.to_string();
+        spawn_local(async move {
+            let res = api::restore_image(&id, &csrf).await;
+            let _ = restore_busy.try_set(false);
+            match res {
+                Ok(_) => {
+                    let _ = drawer_open.try_set(false);
+                    let _ = drawer_error.try_set(None);
+                    let _ = selected.try_set(None);
+                    let _ = reload_tick.try_update(|v| *v = v.wrapping_add(1));
+                    state.toast(
+                        ToastKind::Success,
+                        pick_untracked(
+                            "图片已恢复（关联分享链接需重新创建）",
+                            "Image restored (share links remain revoked)",
+                        ),
+                    );
+                }
+                Err(err) => {
+                    if err.status == 409 {
+                        let en = !pick_untracked("", "1").is_empty();
+                        let detail_msg = err.display_message();
+                        let msg = if en {
+                            format!("Cannot restore (409): {detail_msg}")
+                        } else {
+                            format!("无法恢复（409）：{detail_msg}")
+                        };
+                        let _ = drawer_error.try_set(Some(msg.clone()));
+                        state.toast(ToastKind::Error, msg);
+                    } else {
+                        let _ = drawer_error.try_set(Some(err.display_message()));
+                        state.handle_api_error(&err);
+                    }
+                }
             }
         });
     };
@@ -569,6 +652,15 @@ pub fn ImagesPage() -> impl IntoView {
             </select>
             <button type="submit" class="btn btn-primary btn-sm">{move || t!(i18n, search)}</button>
         </form>
+
+        <Show when=move || state_filter.get() == "deleted">
+            <div class="alert alert-info mb-3">
+                {move || pick(
+                    "已删除图片在宽限期内可恢复，关联分享链接需重新创建。",
+                    "Deleted images can be restored within the grace window; share links stay revoked.",
+                )}
+            </div>
+        </Show>
 
         <Show when=move || batch_mode.get() || !selected_ids.get().is_empty()>
             <div class="batch-bar">
@@ -671,14 +763,28 @@ pub fn ImagesPage() -> impl IntoView {
                     >
                         {move || pick("复制 MD", "Copy MD")}
                     </button>
-                    <button
-                        type="button"
-                        class="btn btn-sm btn-danger"
-                        disabled=move || batch_busy.get() || selected_ids.get().is_empty()
-                        on:click=apply_batch_delete
+                    <Show
+                        when=move || state_filter.get() == "deleted"
+                        fallback=move || view! {
+                            <button
+                                type="button"
+                                class="btn btn-sm btn-danger"
+                                disabled=move || batch_busy.get() || selected_ids.get().is_empty()
+                                on:click=apply_batch_delete
+                            >
+                                {move || pick("批量删除", "Delete selected")}
+                            </button>
+                        }
                     >
-                        {move || pick("批量删除", "Delete selected")}
-                    </button>
+                        <button
+                            type="button"
+                            class="btn btn-sm btn-primary"
+                            disabled=move || batch_busy.get() || selected_ids.get().is_empty()
+                            on:click=apply_batch_restore
+                        >
+                            {move || pick("批量恢复", "Restore selected")}
+                        </button>
+                    </Show>
                 </div>
             </div>
         </Show>
@@ -804,10 +910,25 @@ pub fn ImagesPage() -> impl IntoView {
                                     <a href=viewer.clone() target="_blank" rel="noopener noreferrer" class="btn btn-sm btn-primary">
                                         {move || pick("打开看图页", "Open viewer")}
                                     </a>
-                                    <button type="button" class="btn btn-sm btn-danger" on:click=delete_current>
-                                        {move || t!(i18n, delete)}
-                                    </button>
+                                    {(d.state == ImageState::Deleted).then(|| view! {
+                                        <button
+                                            type="button"
+                                            class="btn btn-sm btn-primary"
+                                            disabled=move || restore_busy.get()
+                                            on:click=restore_current
+                                        >
+                                            {move || if restore_busy.get() { pick("恢复中…", "Restoring…") } else { pick("恢复", "Restore") }}
+                                        </button>
+                                    })}
+                                    {(d.state != ImageState::Deleted).then(|| view! {
+                                        <button type="button" class="btn btn-sm btn-danger" on:click=delete_current>
+                                            {move || t!(i18n, delete)}
+                                        </button>
+                                    })}
                                 </div>
+                                {move || drawer_error.get().map(|msg| view! {
+                                    <div class="alert alert-error mb-3" role="alert">{msg}</div>
+                                })}
 
                                 <div class="card-compact mb-3">
                                     <div class="section-label">
