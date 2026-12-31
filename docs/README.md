@@ -13,9 +13,9 @@
 
 | 文档 | 内容摘要 |
 | :--- | :--- |
-| [configuration.md](configuration.md) | `xlmage.toml` 全量字段、环境变量覆盖规则、启动校验约束、预留未生效项说明、数据库运行时策略与系统设置 |
-| [deployment.md](deployment.md) | 裸机单二进制与 `systemd`、Docker Compose（SQLite / PostgreSQL）、Nginx / Caddy 反向代理、首次初始化、多实例对象存储配置与热重载、健康探针、备份恢复、升级迁移与故障排查 |
-| [api.md](api.md) | 鉴权方式与权限 Scope、响应信封与 RFC 9457 错误码表、全部 HTTP 路由（公开/SSR/网关/上传/秒传/管理）、`xlmage` CLI 子命令与参数参考 |
-| [security.md](security.md) | 默认安全基线、加密与令牌模型、上传/SVG/媒体处理防线、隐私防枚举与秒传跨租户隔离、HTTP/代理/CSRF/限流机制 |
-| [development.md](development.md) | Workspace 与 crate 边界、`gateway/` 与 `upload/` 模块结构、双数据库迁移、缓存与 Worker 设计、源码构建、测试矩阵、CI 与压测复现 |
+| [configuration.md](configuration.md) | `xlmage.toml` 全量字段、环境变量覆盖规则、启动校验约束、删除宽限期、兼容层与指标配置、数据库运行时策略与系统设置 |
+| [deployment.md](deployment.md) | 裸机单二进制与 `systemd`、Docker Compose（SQLite / PostgreSQL）、已实测极简镜像与多架构发布、Prometheus 抓取、反向代理与直传 CORS/CSP 说明、首次初始化、多实例对象存储、健康探针、备份恢复与故障排查 |
+| [api.md](api.md) | 鉴权方式与权限 Scope、响应信封与 RFC 9457 错误码表、全部 HTTP 路由（公开/SSR/网关/上传/秒传/URL 抓取/预签名直传/回收站恢复/统计/密码修改/管理）、兼容层（Lsky Pro v1 & SM.MS v2）、独立 `/metrics` 与 `xlmage` CLI 参考 |
+| [security.md](security.md) | 默认安全基线、加密/令牌/会话轮换模型、SSRF 双开关防线、预签名直传校验、上传/SVG/媒体处理防线、隔离 `/metrics` 与兼容层约束、删除宽限期恢复保护、隐私防枚举与 HTTP 边界 |
+| [development.md](development.md) | Workspace 与 crate 边界、`api/admin/`、`compat/`、`metrics.rs`、`gateway/` 与 `upload/` 模块结构、双数据库迁移、缓存与 Worker 设计、源码构建、测试矩阵、CI/发布工作流与压测复现 |
 | [benchmarks.md](benchmarks.md) | 可复现基准测试说明、不同 Release 编译配置对比与实测数据 |

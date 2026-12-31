@@ -7,7 +7,7 @@
 | 个人 / 轻量 VPS | 单二进制 + SQLite + 本地磁盘 | 零外部依赖，内存占用低，维护最简单 |
 | 中高并发 / 多实例 | Docker Compose + PostgreSQL + 对象存储 | 支持高并发写入与无状态水平扩展（媒体与上传临时目录走对象存储/本地卷） |
 
-> **说明**：[deploy/Dockerfile.minimal](../deploy/Dockerfile.minimal) 为三阶段 `musl` + `scratch` 实验性模板，尚未在 Linux 环境实际执行 `docker build`；如需容器化，建议先在目标构建机上验证构建与镜像体积。
+> **极简镜像与发布产物**：[deploy/Dockerfile.minimal](../deploy/Dockerfile.minimal)（三阶段 `musl` + `scratch`，非 root `65532:65532`，内置 `HEALTHCHECK`）已在 Linux 环境完成端到端构建与冒烟实测（**`10.3 MB` content / `29.4 MB` disk**，`29,386,990 B` 未压缩，覆盖 `SQLite` + `PostgreSQL` + `S3`/`R2`/`OSS`/`COS` + 内嵌 WASM）。仓库的 [.github/workflows/release.yml](../.github/workflows/release.yml) 在推送 `v*` 标签或手动触发时自动构建多架构二进制归档（`x86_64-unknown-linux-musl`、`aarch64-unknown-linux-musl`、`aarch64-apple-darwin` + `SHA256SUMS`）并向 GHCR 推送多架构镜像（`linux/amd64,linux/arm64`）。
 
 ---
 
@@ -152,10 +152,32 @@ https://img.example.com/admin/setup?token=<setup_token>
 - `is_enabled` / `is_default`：启用状态与默认策略标记。
 
 > **安全边界**：私密图、分享受保护图及 SVG 文件**始终**经由应用网关代理流式返回，不会下发预签名重定向，确保权限撤销与 `sandbox` CSP / `attachment` 响应头始终生效。
+>
+> **预签名直传（`presign_put`）浏览器端要求**：若未来或自定义前端直接从浏览器向 S3 / R2 / OSS / COS 执行预签名 `PUT`，必须在对应存储桶配置允许来源站点的 **CORS**（允许 `PUT` 与 `Content-Type` / `Cache-Control` 等签名请求头），并将目标对象存储域名加入前端响应的 CSP `connect-src` 白名单（当前内嵌静态资源的 `ADMIN_CSP` 默认为 `connect-src 'self'`）。纯服务端/CLI 客户端调用无此限制。
 
 ---
 
 ## 运维操作
+
+### Prometheus 指标抓取（可选，默认关闭）
+
+在配置中启用 `[telemetry]` 后，服务端会在**独立内网端口**（绝不与公网主路由共用）启动指标服务；公网主端口访问 `GET /metrics` 始终返回 `404`。
+
+```toml
+[telemetry]
+metrics_enabled = true
+metrics_bind = "127.0.0.1:9090" # 若跨容器抓取，请绑定内网网卡地址并限制防火墙访问
+```
+
+Prometheus 抓取示例（指标明细见 [api.md](api.md#prometheus-metrics独立监听器)）：
+
+```yaml
+scrape_configs:
+  - job_name: xlmage
+    scrape_interval: 15s
+    static_configs:
+      - targets: ["127.0.0.1:9090"]
+```
 
 ### 健康探针
 - 存活探针：`GET /healthz`

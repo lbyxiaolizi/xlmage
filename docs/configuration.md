@@ -38,7 +38,7 @@
 | `allow_registration` | `XLMAGE__SECURITY__ALLOW_REGISTRATION` | `bool` | `false` | 初始/回退注册开关；初始化后以数据库 `settings` 中的运行时设置为准 |
 | `allow_svg_upload` | `XLMAGE__SECURITY__ALLOW_SVG_UPLOAD` | `bool` | `false` | 初始/全局 SVG 上传总开关；为 `false` 时，角色组策略不允许加入 `image/svg+xml` |
 | `secure_cookies` | `XLMAGE__SECURITY__SECURE_COOKIES` | `bool` | `true` | 会话 Cookie 是否附带 `Secure` 属性；仅在本地纯 HTTP 调试时设为 `false` |
-| `allow_url_fetch` | `XLMAGE__SECURITY__ALLOW_URL_FETCH` | `bool` | `false` | **预留字段**：当前 `v0.1.0` 未接入远程 URL 抓取入口 |
+| `allow_url_fetch` | `XLMAGE__SECURITY__ALLOW_URL_FETCH` | `bool` | `false` | **已生效（默认关闭）**：远程 URL 抓取静态总开关；须同时开启后台系统设置中的 `allow_url_fetch`，`POST /api/v1/upload/from-url` 才会放行（双开关防御） |
 
 ### `[database]`
 
@@ -70,6 +70,7 @@
 | `enabled` | `XLMAGE__WORKER__ENABLED` | `bool` | `true` | 是否启动进程内异步任务 Worker（变体生成、对象删除与 TTL 过期清理） |
 | `concurrency` | `XLMAGE__WORKER__CONCURRENCY` | `usize` | `2` | `enabled = true` 时必须 `>= 1` |
 | `ttl_sweep_interval_secs` | `XLMAGE__WORKER__TTL_SWEEP_INTERVAL_SECS` | `u64` | `60` | `enabled = true` 时必须 `> 0`；过期图片扫描间隔 |
+| `delete_grace_period_secs` | `XLMAGE__WORKER__DELETE_GRACE_PERIOD_SECS` | `u64` | `3600` | 软删除宽限期（回收站可恢复窗口，秒）；设 `0` 则删除后立即入队物理对象清理 |
 
 ### `[telemetry]`
 
@@ -77,16 +78,22 @@
 | :--- | :--- | :--- | :--- | :--- |
 | `log_level` | `XLMAGE__TELEMETRY__LOG_LEVEL` | `string` | `"info"` | `tracing-subscriber` 过滤表达式；若进程设置了 `RUST_LOG`，优先级更高 |
 | `log_format` | `XLMAGE__TELEMETRY__LOG_FORMAT` | `"json"` \| `"pretty"` | `"json"` | 输出至 `stderr` |
-| `metrics_enabled` | `XLMAGE__TELEMETRY__METRICS_ENABLED` | `bool` | `false` | **预留字段**：当前 `v0.1.0` 尚未启动 Prometheus 导出服务 |
-| `metrics_bind` | `XLMAGE__TELEMETRY__METRICS_BIND` | `string` | `"127.0.0.1:9090"` | **预留字段**：同上 |
+| `metrics_enabled` | `XLMAGE__TELEMETRY__METRICS_ENABLED` | `bool` | `false` | **已生效（默认关闭，无需额外 feature）**：开启后在独立监听器暴露 Prometheus `0.0.4` `/metrics`；公网主路由始终返回 `404` |
+| `metrics_bind` | `XLMAGE__TELEMETRY__METRICS_BIND` | `string` | `"127.0.0.1:9090"` | **已生效**：独立指标监听地址，默认仅绑回环接口，严禁与公网主路由混用 |
 
-### `[compat]`（预留未生效）
+### `[compat]`（可选生态兼容层，默认全关）
 
-| 配置项 | 环境变量 | 类型 | 默认值 | 当前状态 |
+已内置编译，无需额外 Cargo feature，全部路由复用原生上传、统计与宽限期软删安全管线。
+
+| 配置项 | 环境变量 | 类型 | 默认值 | 说明 |
 | :--- | :--- | :--- | :--- | :--- |
-| `smms_enabled` | `XLMAGE__COMPAT__SMMS_ENABLED` | `bool` | `false` | **预留字段**：当前 `v0.1.0` 仅解析，未挂载兼容路由 |
-| `lsky_enabled` | `XLMAGE__COMPAT__LSKY_ENABLED` | `bool` | `false` | **预留字段**：同上 |
-| `mount_at_root` | `XLMAGE__COMPAT__MOUNT_AT_ROOT` | `"none"` \| `"lsky-v1"` \| `"smms-v2"` | `"none"` | **预留字段**：同上 |
+| `smms_enabled` | `XLMAGE__COMPAT__SMMS_ENABLED` | `bool` | `false` | 开启后挂载 `/compat/smms/api/v2/*` |
+| `lsky_enabled` | `XLMAGE__COMPAT__LSKY_ENABLED` | `bool` | `false` | 开启后挂载 `/compat/lsky/api/v1/*` |
+| `mount_at_root` | `XLMAGE__COMPAT__MOUNT_AT_ROOT` | `"none"` \| `"lsky-v1"` \| `"smms-v2"` | `"none"` | 将对应兼容层额外挂载到根路径；若对应 `*_enabled` 为 `false` 则忽略并打印告警 |
+
+> **警告（`mount_at_root = "lsky-v1"`）**：启用且 `lsky_enabled = true` 时，服务端会用 Lsky Pro v1 处理器**原地替换** 4 个原生 `/api/v1` 路由（`POST /api/v1/tokens`、`POST /api/v1/upload`、`GET /api/v1/images`、`DELETE /api/v1/images/{short_id}`）并挂载 `GET /api/v1/profile`，这会导致原生 `/admin` SPA 的对应功能失效。推荐保持 `mount_at_root = "none"`，在客户端将基础地址设为 `https://<domain>/compat/lsky/api/v1`。
+>
+> `mount_at_root = "smms-v2"`（且 `smms_enabled = true`）会在 `/api/v2/*` 挂载 SM.MS 兼容路由，与原生 `/api/v1/*` 无冲突。
 
 > 参考配置文件模板见 [deploy/xlmage.toml.example](../deploy/xlmage.toml.example)。
 
@@ -106,7 +113,7 @@
 | `allow_svg_upload` | `bool` | `false` | 是否允许上传 SVG（启用后强制 `attachment` + `sandbox` CSP） |
 | `allow_public_gallery` | `bool` | `true` | 是否开放 `/explore` 与 `GET /api/v1/public/images` |
 | `openapi_enabled` | `bool` | `true` | 是否开放 `GET /api/v1/openapi.json` |
-| `allow_url_fetch` | `bool` | `false` | 预留字段（当前 `v0.1.0` 未接入远程抓取接口） |
+| `allow_url_fetch` | `bool` | `false` | 远程 URL 抓取运行时开关（**双门禁**：须与静态 `security.allow_url_fetch = true` 同时开启才会放行；`GET /api/v1/settings/public` 暴露该运行时值） |
 
 ### 角色组策略（`RoleGroupConfig`）
 

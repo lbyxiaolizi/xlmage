@@ -13,9 +13,9 @@
 
 | Scope | 含义 |
 | :--- | :--- |
-| `upload` | 上传、预检与秒传提交 |
-| `read` | 读取本人图片、相册与导出信息 |
-| `delete` | 删除本人图片 |
+| `upload` | 上传、预检、秒传提交、远程 URL 抓取与预签名直传 |
+| `read` | 读取本人图片、统计概览、相册与导出信息 |
+| `delete` | 删除与回收站恢复本人图片 |
 | `manage_albums` | 创建、修改、删除相册及增删相册图片 |
 | `manage_shares` | 创建与撤销分享链接 |
 | `admin` | 访问 `/api/v1/admin/*`（同时要求账号角色本身为管理员） |
@@ -126,18 +126,23 @@
 | `POST` | `/api/v1/auth/login` | 公开 | 登录并建立会话 Cookie |
 | `POST` | `/api/v1/auth/register` | 公开（受开关控制） | 自助注册 |
 | `POST` | `/api/v1/auth/logout` | 会话 + CSRF | 登出并吊销会话 |
+| `POST` | `/api/v1/auth/password` | 会话 + CSRF（拒绝 API Token） | 自助修改密码：校验旧密码（错误 `401`），要求新密码 `8..=256` 字节且与旧密码不同（否则 `400`），原子吊销旧会话并签发新会话与新 CSRF，已有 API Token 保持有效；返回 `AuthMeResponse` 并审计 `auth.password_change` |
 | `GET` | `/api/v1/auth/me` | 已认证 | 获取当前用户、角色组与 CSRF 信息 |
 | `GET` | `/api/v1/settings/public` | 公开 | 获取可公开展示的站点能力开关 |
+| `GET` | `/api/v1/stats/overview` | `read` | 存储与去重统计概览（`?scope=me\|global`；管理员默认 `global`，普通用户默认 `me` 且请求 `global` 返回 `403`；返回 `Cache-Control: private, no-store` 与按策略/MIME 汇总的活跃图片逻辑字节、物理字节、去重节省量/比例及回收站/过期计数） |
 | `GET` | `/api/v1/tokens` | 已认证 | 列出本人 API Token |
 | `POST` | `/api/v1/tokens` | 已认证（会话需 CSRF） | 创建 API Token（明文仅创建时返回一次） |
 | `DELETE` | `/api/v1/tokens/{id}` | 已认证（会话需 CSRF） | 吊销 API Token |
 
-### 2. 上传与免重传秒传
+### 2. 上传、秒传、URL 抓取与预签名直传
 | 方法 | 路径 | 鉴权 | 说明 |
 | :--- | :--- | :--- | :--- |
 | `POST` | `/api/v1/upload` | 登录或游客（受组策略控制） | `multipart/form-data` 上传图片 |
 | `POST` | `/api/v1/upload/precheck` | 已认证 | 只读 `blake3` 秒传预检 |
 | `POST` | `/api/v1/upload/instant` | 已认证 + `upload` | 预检命中后直接提交秒传（跳过重传原文件） |
+| `POST` | `/api/v1/upload/from-url` | 已认证 + CSRF + `upload`（禁用游客） | 经 SSRF 纵深防御的远程 URL 抓取上传；须同时开启 `security.allow_url_fetch` 与后台 `settings.allow_url_fetch`（否则 `403`）；逐跳校验最多 5 次重定向并流式限额落盘，返回 `UploadDataDto` |
+| `POST` | `/api/v1/upload/presign` | 已认证 + CSRF + `upload` | 签发 900s 预签名直传 `PUT` URL 与 HMAC 完成票据（仅限非字节变更策略与支持 `presign_put` 的后端，否则 `409`；拒绝含 `{blake3_prefix}` 的键模板 `409` 与 `unlisted` 可见性 `400`） |
+| `POST` | `/api/v1/upload/presign/complete` | 已认证 + CSRF + `upload` | 校验 HMAC 票据（篡改 `403`、过期 `410`、归属不符 `403`），`head()` 检查体积并流式回源验证魔数 MIME、尺寸限额与哈希，去重或失败时自动清理冗余对象；重复提交同票据返回 `409` |
 
 **预检请求与响应（`POST /api/v1/upload/precheck`）**
 
@@ -175,6 +180,49 @@
 - 仅查询**当前调用者本人**在目标存储策略下的 `active` 对象；不存在、跨租户对象与游客对象均统一返回 `404 Not Found`。
 - 成功后返回 `201 Created` 与标准 `UploadDataDto`（`deduplicated: true`），并记录审计日志。
 
+**`POST /api/v1/upload/from-url` 请求示例**
+
+```json
+{
+  "url": "https://example.com/photo.png",
+  "filename": null,
+  "strategy_id": null,
+  "album_id": null,
+  "visibility": "public",
+  "expires_in_seconds": null
+}
+```
+
+**`POST /api/v1/upload/presign` 与 `/complete` 请求/响应示例**
+
+```json
+// POST /api/v1/upload/presign Request
+{
+  "filename": "photo.png",
+  "mime": "image/png",
+  "size": 192283,
+  "strategy_id": null,
+  "album_id": null,
+  "visibility": "public",
+  "expires_in_seconds": null
+}
+
+// Response.data
+{
+  "upload_url": "https://<bucket>.<endpoint>/...",
+  "method": "PUT",
+  "headers": {
+    "Content-Type": "image/png",
+    "Cache-Control": "public, max-age=31536000, immutable"
+  },
+  "upload_ticket": "<payload_b64>.<hmac_sig_b64>",
+  "expires_at": "2026-12-31T08:15:00Z"
+}
+
+// POST /api/v1/upload/presign/complete Request
+{ "upload_ticket": "<payload_b64>.<hmac_sig_b64>" }
+```
+
 **`curl` 上传示例**
 
 ```bash
@@ -190,10 +238,12 @@ curl -sS -X POST "https://img.example.com/api/v1/upload" \
 | `GET` | `/api/v1/public/exports/{target}` | 公开 | 导出占位符版客户端配置（`target`: `sharex` \| `picgo` \| `upic`） |
 | `GET` | `/api/v1/images` | `read` | 分页查询本人图片（管理员可查全局） |
 | `POST` | `/api/v1/images/batch-update` | `upload` | 批量更新图片可见性 / 过期策略（单次去重后最多 100 项） |
-| `POST` | `/api/v1/images/batch-delete` | `delete` | 批量软删图片、撤销分享并释放对象引用（最多 100 项） |
+| `POST` | `/api/v1/images/batch-delete` | `delete` | 批量软删图片（进入 `worker.delete_grace_period_secs` 宽限期）、撤销分享并释放对象引用（最多 100 项） |
+| `POST` | `/api/v1/images/batch-restore` | `delete` | 批量恢复回收站中的图片（最多 100 项；缺失/无权/非已删/对象不可用或删除进行中项归入 `skipped_ids`） |
 | `GET` | `/api/v1/images/{short_id}` | `read` | 获取图片详情、变体与所属相册 |
 | `PATCH` | `/api/v1/images/{short_id}` | `upload` / 拥有者 | 更新可见性等属性 |
-| `DELETE` | `/api/v1/images/{short_id}` | `delete` | 原子软删图片、吊销分享并释放对象引用 |
+| `DELETE` | `/api/v1/images/{short_id}` | `delete` | 原子软删图片（进入宽限期）、吊销分享并释放对象引用 |
+| `POST` | `/api/v1/images/{short_id}/restore` | `delete` | 宽限期内原子恢复软删图片（返回 `{id, object_reactivated, job_cancelled}`；不存在/非已删/无权返回 `404`；底层对象不可用或删除任务执行中返回 `409`；已撤销的分享链接保持撤销） |
 | `GET` | `/api/v1/images/by-token/{token}` | 凭证 | 渲染删除确认页（日志与错误路径自动脱敏为 `[REDACTED]`） |
 | `POST` | `/api/v1/images/by-token/{token}/confirm` | 凭证 + 删除 CSRF | 确认页面提交删除 |
 | `DELETE` | `/api/v1/images/by-token/{token}` | 凭证 | 直接按删除令牌删除图片 |
@@ -255,6 +305,65 @@ curl -sS -X POST "https://img.example.com/api/v1/upload" \
 | `POST` | `/api/v1/admin/jobs/{id}/retry` | 手动重试失败任务 |
 | `GET` | `/api/v1/admin/audit-logs` | 查询审计日志 |
 | `GET` / `PUT` | `/api/v1/admin/settings` | 读取 / 更新运行时系统设置 |
+
+---
+
+## 生态兼容层（默认关闭）
+
+兼容层由 `[compat]` 配置项控制（见 [configuration.md](configuration.md#compat可选生态兼容层默认全关)），全部复用原生上传、统计与软删宽限期安全管线。
+
+### Lsky Pro v1（`compat.lsky_enabled = true`）
+
+默认挂载在 `/compat/lsky/api/v1/*`；若额外开启 `compat.mount_at_root = "lsky-v1"`，将原地替换 4 个原生 `/api/v1` 路由并新增 `GET /api/v1/profile`（会破坏原生 `/admin` SPA，不推荐）。
+
+| 方法 | 路径 | 鉴权 | 说明 |
+| :--- | :--- | :--- | :--- |
+| `POST` | `/compat/lsky/api/v1/tokens` | 邮箱 + 密码（IP+邮箱限流） | 接受 JSON 或 `application/x-www-form-urlencoded`，签发最小权限 Token（`upload \| read \| delete`，绝不含 `admin`） |
+| `GET` | `/compat/lsky/api/v1/profile` | Bearer Token（`read`） | 用户与存储空间概览（`size` 单位为 **KB 浮点**） |
+| `POST` | `/compat/lsky/api/v1/upload` | Bearer Token（`upload`） | Multipart 上传，支持 `permission=0`（私密）/ `1`（公开），返回 `size`（KB 浮点）与多格式链接 |
+| `GET` | `/compat/lsky/api/v1/images` | Bearer Token（`read`） | Laravel 分页器格式列表（支持 `page`、`per_page`、`album_id`、`q`/`keyword`） |
+| `DELETE` | `/compat/lsky/api/v1/images/{key}` | Bearer Token（`delete`） | 按 `short_id` 执行宽限期软删 |
+
+统一响应信封：
+
+```json
+{ "status": true, "message": "success", "data": {} }
+```
+
+### SM.MS v2（`compat.smms_enabled = true`）
+
+默认挂载在 `/compat/smms/api/v2/*`；若设置 `compat.mount_at_root = "smms-v2"`，同步挂载 `/api/v2/*`（与原生 `/api/v1/*` 无冲突）。
+
+**鉴权请求头差异**：SM.MS 兼容路由接受原始 **`Authorization: <token>`**（不带 `Bearer ` 前缀；同时兼容带 `Bearer ` 的写法），归一化仅局限在 SM.MS 兼容模块内，不影响原生接口。
+
+| 方法 | 路径 | 鉴权 | 说明 |
+| :--- | :--- | :--- | :--- |
+| `POST` | `/compat/smms/api/v2/upload` | `Authorization: <token>` | 表单字段 `smfile`，`size` 为**字节整数**；去重命中时返回 HTTP `200` + `success: false`、`code: "image_repeated"`、`images: "<url>"` |
+| `GET` | `/compat/smms/api/v2/upload_history` | `Authorization: <token>`（`read`） | 数组列表；出于安全考虑，`hash` 字段输出 `short_id`（绝不暴露数据库 `delete_token_hash`） |
+| `GET` | `/compat/smms/api/v2/delete/{hash}` | 删除凭证或登录态（`delete`） | 优先按明文删除令牌常量时间校验（免登录），否则按已认证拥有者的 `short_id` 执行宽限期软删 |
+| `GET` / `POST` | `/compat/smms/api/v2/profile` | `Authorization: <token>`（`read`） | 返回用户名、邮箱、角色与物理磁盘占用 |
+
+统一响应信封：
+
+```json
+{ "success": true, "code": "success", "message": "Upload success.", "data": {}, "RequestId": "..." }
+```
+
+---
+
+## Prometheus `/metrics`（独立监听器）
+
+启用 `telemetry.metrics_enabled = true` 后，仅在 `telemetry.metrics_bind`（默认 `127.0.0.1:9090`）提供指标端点；**公网主监听端口访问 `/metrics` 始终返回 `404`**。
+
+- 路径：`GET /metrics`、`HEAD /metrics`
+- 响应头：`Content-Type: text/plain; version=0.0.4; charset=utf-8`、`Cache-Control: no-store`、`X-Content-Type-Options: nosniff`
+- 指标（全部采用严格受控的低基数标签）：
+  - `xlmage_http_requests_total{method,status_class}`（Counter：`GET`/`HEAD`/`POST`/`PUT`/`PATCH`/`DELETE`/`OTHER` × `2xx`/`3xx`/`4xx`/`5xx`）
+  - `xlmage_http_request_duration_seconds`（Histogram：`0.001`..`10` 与 `+Inf`）
+  - `xlmage_rate_limit_rejections_total`（Counter：HTTP `429` 拒绝次数）
+  - `xlmage_cache_requests_total{cache,result}`（Counter：`public_meta`/`variant_meta`/`media_bytes` × `hit`/`miss`）
+  - `xlmage_worker_jobs_total{job_type,result}`（Counter：`generate_variants`/`delete_object` × `succeeded`/`failed`）
+  - `xlmage_build_info{version}`（Gauge：`1`）
 
 ---
 
