@@ -4,6 +4,7 @@
 
 mod multipart;
 mod persistence;
+pub mod presign;
 mod response;
 mod service;
 mod staging;
@@ -14,7 +15,8 @@ use axum::extract::{Multipart, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use xlmage_shared::{
-    ApiResponse, UploadFromUrlRequest, UploadInstantRequest, UploadPrecheckRequest,
+    ApiResponse, CompletePresignUploadRequest, PresignUploadRequest, UploadFromUrlRequest,
+    UploadInstantRequest, UploadPrecheckRequest,
 };
 
 use crate::error::trace_id_from_ext;
@@ -114,6 +116,48 @@ pub async fn upload_from_url(
         .unwrap_or_else(|| "unknown".to_string());
 
     match url_fetch::execute_upload_from_url(&state, &headers, &client_ip, req, instance, &trace_id)
+        .await
+    {
+        Ok(data) => (
+            StatusCode::CREATED,
+            Json(ApiResponse::ok("uploaded", data)),
+        )
+            .into_response(),
+        Err(err) => err.into_response(),
+    }
+}
+
+/// `POST /api/v1/upload/presign` — issues a short-lived presigned PUT URL and HMAC-signed ticket.
+pub async fn presign_upload(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    ext: axum::http::Extensions,
+    Json(req): Json<PresignUploadRequest>,
+) -> Response {
+    let trace_id = trace_id_from_ext(&ext);
+    let instance = "/api/v1/upload/presign";
+
+    match presign::execute_presign(&state, &headers, req, instance, &trace_id).await {
+        Ok(data) => Json(ApiResponse::ok("ok", data)).into_response(),
+        Err(err) => err.into_response(),
+    }
+}
+
+/// `POST /api/v1/upload/presign/complete` — verifies an uploaded presigned object and commits it.
+pub async fn presign_upload_complete(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    ext: axum::http::Extensions,
+    Json(req): Json<CompletePresignUploadRequest>,
+) -> Response {
+    let trace_id = trace_id_from_ext(&ext);
+    let instance = "/api/v1/upload/presign/complete";
+    let client_ip = ext
+        .get::<ClientIp>()
+        .map(|c| c.0.to_string())
+        .unwrap_or_else(|| "unknown".to_string());
+
+    match presign::execute_presign_complete(&state, &headers, &client_ip, req, instance, &trace_id)
         .await
     {
         Ok(data) => (

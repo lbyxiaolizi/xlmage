@@ -192,6 +192,38 @@ pub struct UploadFromUrlRequest {
     pub expires_in_seconds: Option<u64>,
 }
 
+/// Request for a direct-to-object-storage presigned PUT upload (`POST /api/v1/upload/presign`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PresignUploadRequest {
+    pub filename: String,
+    pub mime: String,
+    pub size: u64,
+    #[serde(default)]
+    pub strategy_id: Option<i64>,
+    #[serde(default)]
+    pub album_id: Option<ShortId>,
+    #[serde(default)]
+    pub visibility: Option<ImageVisibility>,
+    #[serde(default)]
+    pub expires_in_seconds: Option<u64>,
+}
+
+/// Response containing a short-lived presigned PUT URL and HMAC-signed completion ticket.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PresignUploadResponse {
+    pub upload_url: String,
+    pub method: String,
+    pub headers: std::collections::BTreeMap<String, String>,
+    pub upload_ticket: String,
+    pub expires_at: String,
+}
+
+/// Completion request verifying a previously uploaded presigned object (`POST /api/v1/upload/presign/complete`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompletePresignUploadRequest {
+    pub upload_ticket: String,
+}
+
 // ---------------------------------------------------------------------------
 // Image & variant DTOs
 // ---------------------------------------------------------------------------

@@ -17,12 +17,14 @@ pub use config::{
 pub use dto::{
     AlbumDto, AlbumImageModifyRequest, ApiResponse, ApiTokenDto, AuditLogDto, AuthMeResponse,
     BatchAlbumIdsRequest, BatchImageIdsRequest, BatchOperationResponse, BatchUpdateAlbumsRequest,
-    BatchUpdateImagesRequest, CreateAlbumRequest, CreateApiTokenRequest, CreateRoleGroupRequest,
+    BatchUpdateImagesRequest, CompletePresignUploadRequest, CreateAlbumRequest,
+    CreateApiTokenRequest, CreateRoleGroupRequest,
     CreateShareLinkRequest, CreateStorageStrategyRequest, CreatedApiTokenResponse, CurrentUserDto,
     ExpiryUpdate, ExportRequest, ExportResponse, ExportTarget, GroupStrategyBindingDto,
     HealthResponse, ImageDetailDto, ImageLinksDto, ImageSort, ImageSummaryDto, ImageVariantDto,
     JobDto, ListImagesQuery, LoginRequest, MAX_BATCH_IDS, OEmbedResponse, PageQuery, PageResponse,
-    PublicImageDto, PublicSettingsDto, RegisterRequest, RoleGroupDto, SettingDto,
+    PresignUploadRequest, PresignUploadResponse, PublicImageDto,
+    PublicSettingsDto, RegisterRequest, RoleGroupDto, SettingDto,
     SetupInitializeRequest, SetupInitializeResponse, SetupStatusResponse, ShareLinkDto,
     StorageStrategyDto, StrategyTestResult, SystemSettings, UnlockShareRequest, UpdateAlbumRequest,
     UpdateImageRequest, UpdateRoleGroupRequest, UpdateSettingRequest, UpdateStorageStrategyRequest,
@@ -298,5 +300,42 @@ mod tests {
         assert_eq!(minimal.album_id, None);
         assert_eq!(minimal.visibility, None);
         assert_eq!(minimal.expires_in_seconds, None);
+    }
+
+    #[test]
+    fn presign_upload_dtos_roundtrip() {
+        let sid = ShortId::parse("a9K2xP7mQ4nR").unwrap();
+        let req = PresignUploadRequest {
+            filename: "photo.png".to_string(),
+            mime: "image/png".to_string(),
+            size: 1024,
+            strategy_id: Some(3),
+            album_id: Some(sid),
+            visibility: Some(ImageVisibility::Public),
+            expires_in_seconds: Some(7200),
+        };
+        let json = serde_json::to_string(&req).unwrap();
+        let back: PresignUploadRequest = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, req);
+
+        let mut headers = std::collections::BTreeMap::new();
+        headers.insert("Content-Type".to_string(), "image/png".to_string());
+        let resp = PresignUploadResponse {
+            upload_url: "https://bucket.example.com/key?sig=abc".to_string(),
+            method: "PUT".to_string(),
+            headers,
+            upload_ticket: "payload.sig".to_string(),
+            expires_at: "2026-12-31T08:00:00.000Z".to_string(),
+        };
+        let rjson = serde_json::to_string(&resp).unwrap();
+        let rback: PresignUploadResponse = serde_json::from_str(&rjson).unwrap();
+        assert_eq!(rback, resp);
+
+        let complete = CompletePresignUploadRequest {
+            upload_ticket: "payload.sig".to_string(),
+        };
+        let cjson = serde_json::to_string(&complete).unwrap();
+        let cback: CompletePresignUploadRequest = serde_json::from_str(&cjson).unwrap();
+        assert_eq!(cback, complete);
     }
 }

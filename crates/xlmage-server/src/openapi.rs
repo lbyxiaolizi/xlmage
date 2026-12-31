@@ -130,6 +130,14 @@ fn doc_upload_instant() {}
 #[allow(dead_code)]
 fn doc_upload_from_url() {}
 
+#[utoipa::path(post, path = "/api/v1/upload/presign", tag = "upload", responses((status = 200, description = "Presigned PUT URL and HMAC-signed completion ticket issued"), (status = 400, description = "Invalid request", body = ProblemDetailsSchema), (status = 403, description = "Forbidden, CSRF invalid, or missing scope", body = ProblemDetailsSchema), (status = 404, description = "Album not found", body = ProblemDetailsSchema), (status = 409, description = "Mutating policy or strategy does not support presign_put", body = ProblemDetailsSchema), (status = 413, description = "File too large", body = ProblemDetailsSchema), (status = 415, description = "Unsupported MIME", body = ProblemDetailsSchema), (status = 429, description = "Rate limited", body = ProblemDetailsSchema)))]
+#[allow(dead_code)]
+fn doc_upload_presign() {}
+
+#[utoipa::path(post, path = "/api/v1/upload/presign/complete", tag = "upload", responses((status = 201, description = "Verified presigned PUT upload committed"), (status = 400, description = "Invalid request or empty file", body = ProblemDetailsSchema), (status = 403, description = "Invalid ticket, cross-user ticket, CSRF invalid, or missing scope", body = ProblemDetailsSchema), (status = 404, description = "Uploaded object or album not found", body = ProblemDetailsSchema), (status = 409, description = "Ticket already completed or mutating policy enabled", body = ProblemDetailsSchema), (status = 410, description = "Upload ticket expired", body = ProblemDetailsSchema), (status = 413, description = "File too large", body = ProblemDetailsSchema), (status = 415, description = "Magic-byte MIME mismatch or disallowed MIME", body = ProblemDetailsSchema), (status = 422, description = "Invalid image or dimension limit exceeded", body = ProblemDetailsSchema), (status = 429, description = "Rate limited", body = ProblemDetailsSchema)))]
+#[allow(dead_code)]
+fn doc_upload_presign_complete() {}
+
 #[utoipa::path(get, path = "/api/v1/images", tag = "images", responses((status = 200, description = "List owned images")))]
 #[allow(dead_code)]
 fn doc_list_images() {}
@@ -253,6 +261,8 @@ fn doc_admin_settings() {}
         doc_precheck,
         doc_upload_instant,
         doc_upload_from_url,
+        doc_upload_presign,
+        doc_upload_presign_complete,
         doc_list_images,
         doc_get_image,
         doc_update_image,

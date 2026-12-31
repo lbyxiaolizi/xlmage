@@ -1,17 +1,19 @@
 //! End-to-end and security tests for `POST /api/v1/upload/from-url` (Commit 1)
 //! and `POST /api/v1/upload/presign` + `/complete` (Commit 2).
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::io::Cursor;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::pin::Pin;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 
 use async_trait::async_trait;
 use axum::http::{HeaderMap, HeaderValue, header as http_header};
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use bytes::Bytes;
 use futures_core::Stream;
 use image::{ImageFormat, Rgba, RgbaImage};
@@ -21,14 +23,22 @@ use url::Url;
 use xlmage_core::config::{
     AppConfig, DatabaseConfig, MediaConfig, SecurityConfig, ServerConfig, WorkerConfig,
 };
-use xlmage_core::security::generate_master_key_base64;
-use xlmage_core::{CoreError, now_utc_ms};
+use xlmage_core::security::{KeyContext, generate_master_key_base64};
+use xlmage_core::{
+    ByteStream, CoreError, ObjectMetadata, PresignedUrl, PutObjectRequest, StorageBackend,
+    StorageCapability, now_utc_ms,
+};
+use xlmage_server::auth::hmac_sha256;
+use xlmage_server::upload::presign::{
+    execute_presign_complete_with_backend, execute_presign_with_backend,
+};
 use xlmage_server::upload::url_fetch::{
     HopByteStream, HopResponse, UrlHopFetcher, execute_upload_from_url_with_fetcher,
 };
 use xlmage_server::{AppState, build_router, init_state};
 use xlmage_shared::{
-    DEFAULT_USER_GROUP_ID, ImageVisibility, ShortId, UploadFromUrlRequest,
+    ApiErrorCode, CompletePresignUploadRequest, DEFAULT_USER_GROUP_ID, ImageVisibility,
+    PresignUploadRequest, ShortId, StorageDriver, UploadFromUrlRequest,
 };
 
 static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -792,4 +802,864 @@ async fn url_fetch_validates_redirects_enforces_streaming_cap_and_persists_with_
     .expect("dedup url fetch");
     assert!(data2.deduplicated);
     assert_eq!(data2.filename, "dup_copy.png");
+}
+
+// ---------------------------------------------------------------------------
+// Presigned PUT upload & completion tests
+// ---------------------------------------------------------------------------
+
+struct MockPresignBackend {
+    strategy_id: i64,
+    objects: Mutex<HashMap<String, Bytes>>,
+    deleted: Mutex<Vec<String>>,
+    spoof_head_size: Mutex<Option<u64>>,
+    last_put_key: Mutex<Option<String>>,
+}
+
+impl MockPresignBackend {
+    fn new(strategy_id: i64) -> Arc<Self> {
+        Arc::new(Self {
+            strategy_id,
+            objects: Mutex::new(HashMap::new()),
+            deleted: Mutex::new(Vec::new()),
+            spoof_head_size: Mutex::new(None),
+            last_put_key: Mutex::new(None),
+        })
+    }
+
+    fn put_raw(&self, key: &str, data: Vec<u8>) {
+        self.objects
+            .lock()
+            .unwrap()
+            .insert(key.to_string(), Bytes::from(data));
+    }
+
+    fn contains(&self, key: &str) -> bool {
+        self.objects.lock().unwrap().contains_key(key)
+    }
+
+    fn deleted_keys(&self) -> Vec<String> {
+        self.deleted.lock().unwrap().clone()
+    }
+
+    fn last_key(&self) -> String {
+        self.last_put_key.lock().unwrap().clone().expect("last key")
+    }
+
+    fn set_spoof_head_size(&self, size: Option<u64>) {
+        *self.spoof_head_size.lock().unwrap() = size;
+    }
+}
+
+#[async_trait]
+impl StorageBackend for MockPresignBackend {
+    fn strategy_id(&self) -> i64 {
+        self.strategy_id
+    }
+
+    fn driver(&self) -> StorageDriver {
+        StorageDriver::S3
+    }
+
+    fn capability(&self) -> StorageCapability {
+        StorageCapability {
+            supports_presign_get: true,
+            supports_presign_put: true,
+            multipart_min_part_bytes: Some(5 * 1024 * 1024),
+        }
+    }
+
+    async fn put_stream(&self, req: PutObjectRequest, mut stream: ByteStream) -> Result<(), CoreError> {
+        let mut buf = Vec::new();
+        while let Some(item) = std::future::poll_fn(|cx| stream.as_mut().poll_next(cx)).await {
+            buf.extend_from_slice(&item?);
+        }
+        self.put_raw(&req.key, buf);
+        Ok(())
+    }
+
+    async fn put_bytes(&self, req: PutObjectRequest, data: Bytes) -> Result<(), CoreError> {
+        self.objects.lock().unwrap().insert(req.key, data);
+        Ok(())
+    }
+
+    async fn get_stream(&self, key: &str) -> Result<ByteStream, CoreError> {
+        let data = self
+            .objects
+            .lock()
+            .unwrap()
+            .get(key)
+            .cloned()
+            .ok_or_else(|| CoreError::NotFound("mock object not found".to_string()))?;
+        let mid = data.len() / 2;
+        let chunks = if mid == 0 {
+            vec![data]
+        } else {
+            vec![data.slice(..mid), data.slice(mid..)]
+        };
+        Ok(Box::pin(ChunkStream {
+            chunks: chunks.into_iter().collect(),
+        }))
+    }
+
+    async fn head(&self, key: &str) -> Result<Option<ObjectMetadata>, CoreError> {
+        let guard = self.objects.lock().unwrap();
+        let Some(data) = guard.get(key) else {
+            return Ok(None);
+        };
+        let size_bytes = self
+            .spoof_head_size
+            .lock()
+            .unwrap()
+            .unwrap_or(data.len() as u64);
+        Ok(Some(ObjectMetadata {
+            size_bytes,
+            content_type: None,
+            etag: Some("mock-etag".to_string()),
+        }))
+    }
+
+    async fn delete(&self, key: &str) -> Result<(), CoreError> {
+        self.objects.lock().unwrap().remove(key);
+        self.deleted.lock().unwrap().push(key.to_string());
+        Ok(())
+    }
+
+    async fn presign_get(
+        &self,
+        key: &str,
+        expires_secs: u64,
+        _response_content_type: Option<&str>,
+    ) -> Result<Option<PresignedUrl>, CoreError> {
+        Ok(Some(PresignedUrl {
+            url: format!("https://mock-bucket.example.com/{key}?get=1"),
+            expires_at: now_utc_ms().saturating_add((expires_secs as i64) * 1000),
+        }))
+    }
+
+    async fn presign_put(
+        &self,
+        req: PutObjectRequest,
+        expires_secs: u64,
+    ) -> Result<Option<PresignedUrl>, CoreError> {
+        *self.last_put_key.lock().unwrap() = Some(req.key.clone());
+        Ok(Some(PresignedUrl {
+            url: format!("https://mock-bucket.example.com/{}?put=1", req.key),
+            expires_at: now_utc_ms().saturating_add((expires_secs as i64) * 1000),
+        }))
+    }
+
+    async fn health_check(&self) -> Result<(), CoreError> {
+        Ok(())
+    }
+}
+
+fn sign_test_ticket(state: &AppState, payload: Value) -> String {
+    let payload_b64 = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&payload).unwrap());
+    let subkey = state.secret_box.derive_subkey(KeyContext::MediaHmac).unwrap();
+    let mut msg = b"presign-ticket-v1:".to_vec();
+    msg.extend_from_slice(payload_b64.as_bytes());
+    let sig_b64 = URL_SAFE_NO_PAD.encode(hmac_sha256(&*subkey, &msg));
+    format!("{payload_b64}.{sig_b64}")
+}
+
+fn make_jpeg(width: u32, height: u32) -> Vec<u8> {
+    let img = image::RgbImage::from_fn(width, height, |x, y| {
+        image::Rgb([(x * 9) as u8, (y * 7) as u8, 128])
+    });
+    let mut buf = Cursor::new(Vec::new());
+    img.write_to(&mut buf, ImageFormat::Jpeg)
+        .expect("encode jpeg");
+    buf.into_inner()
+}
+
+fn non_mutating_group_cfg(max_file_bytes: u64, allowed_mimes: &[&str]) -> Value {
+    json!({
+        "can_upload": true,
+        "max_file_bytes": max_file_bytes,
+        "allowed_mimes": allowed_mimes,
+        "max_concurrency": 3,
+        "rate_per_minute": 60,
+        "rate_per_hour": 300,
+        "rate_per_day": 1000,
+        "strip_exif": false,
+        "save_format": "original",
+        "save_quality": 85
+    })
+}
+
+#[tokio::test]
+async fn presign_http_endpoint_rejects_auth_mutating_policy_and_local_driver() {
+    let srv = TestServer::start("presign-http-reject", false).await;
+    let (admin_cookie, admin_csrf) = srv.setup_admin().await;
+    let alice_id = srv
+        .create_user(&admin_cookie, &admin_csrf, "alice", "AlicePass!12345")
+        .await;
+    let bob_id = srv
+        .create_user(&admin_cookie, &admin_csrf, "bob", "BobPass!1234567")
+        .await;
+    let (alice_cookie, alice_csrf) = srv.login("alice", "AlicePass!12345").await;
+    let alice_read = srv
+        .create_token(&alice_cookie, &alice_csrf, &["read"])
+        .await;
+
+    let sample_req = json!({
+        "filename": "photo.png",
+        "mime": "image/png",
+        "size": 1024
+    });
+
+    // Auth / CSRF / scope checks on /presign.
+    assert_eq!(
+        srv.client
+            .post(format!("{}/api/v1/upload/presign", srv.base_url))
+            .json(&sample_req)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        srv.client
+            .post(format!("{}/api/v1/upload/presign", srv.base_url))
+            .header(header::COOKIE, &alice_cookie)
+            .json(&sample_req)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        srv.client
+            .post(format!("{}/api/v1/upload/presign", srv.base_url))
+            .header(header::AUTHORIZATION, format!("Bearer {alice_read}"))
+            .json(&sample_req)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+
+    // Mutating policy (default group has strip_exif = true) -> 409 Conflict.
+    let mut_resp = srv
+        .client
+        .post(format!("{}/api/v1/upload/presign", srv.base_url))
+        .header(header::COOKIE, &alice_cookie)
+        .header("x-csrf-token", &alice_csrf)
+        .json(&sample_req)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(mut_resp.status(), StatusCode::CONFLICT);
+
+    // Switch to non-mutating policy: local storage driver does not support presign_put -> 409 Conflict.
+    srv.set_group_config(
+        &admin_cookie,
+        &admin_csrf,
+        DEFAULT_USER_GROUP_ID,
+        non_mutating_group_cfg(64 * 1024, &["image/png"]),
+    )
+    .await;
+
+    let local_resp = srv
+        .client
+        .post(format!("{}/api/v1/upload/presign", srv.base_url))
+        .header(header::COOKIE, &alice_cookie)
+        .header("x-csrf-token", &alice_csrf)
+        .json(&sample_req)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(local_resp.status(), StatusCode::CONFLICT);
+
+    // Validation failures before strategy check: unlisted, svg disabled, size 0, oversized.
+    assert_eq!(
+        srv.client
+            .post(format!("{}/api/v1/upload/presign", srv.base_url))
+            .header(header::COOKIE, &alice_cookie)
+            .header("x-csrf-token", &alice_csrf)
+            .json(&json!({ "filename": "a.png", "mime": "image/png", "size": 100, "visibility": "unlisted" }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        srv.client
+            .post(format!("{}/api/v1/upload/presign", srv.base_url))
+            .header(header::COOKIE, &alice_cookie)
+            .header("x-csrf-token", &alice_csrf)
+            .json(&json!({ "filename": "a.svg", "mime": "image/svg+xml", "size": 100 }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNSUPPORTED_MEDIA_TYPE
+    );
+    assert_eq!(
+        srv.client
+            .post(format!("{}/api/v1/upload/presign", srv.base_url))
+            .header(header::COOKIE, &alice_cookie)
+            .header("x-csrf-token", &alice_csrf)
+            .json(&json!({ "filename": "a.png", "mime": "image/png", "size": 0 }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        srv.client
+            .post(format!("{}/api/v1/upload/presign", srv.base_url))
+            .header(header::COOKIE, &alice_cookie)
+            .header("x-csrf-token", &alice_csrf)
+            .json(&json!({ "filename": "a.png", "mime": "image/png", "size": 128 * 1024 }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::PAYLOAD_TOO_LARGE
+    );
+
+    // /complete HTTP checks: unauth, missing CSRF, read-only scope, tampered, expired, cross-user.
+    let expired_ticket = sign_test_ticket(
+        &srv.state,
+        json!({
+            "v": 1,
+            "user_id": alice_id,
+            "strategy_id": 1,
+            "object_key": "2026/12/31/expired.png",
+            "filename": "a.png",
+            "expected_mime": "image/png",
+            "max_size": 1024,
+            "visibility": "public",
+            "album_id": null,
+            "expires_in_seconds": null,
+            "exp": now_utc_ms() - 1_000
+        }),
+    );
+    let bob_ticket = sign_test_ticket(
+        &srv.state,
+        json!({
+            "v": 1,
+            "user_id": bob_id,
+            "strategy_id": 1,
+            "object_key": "2026/12/31/bob.png",
+            "filename": "bob.png",
+            "expected_mime": "image/png",
+            "max_size": 1024,
+            "visibility": "public",
+            "album_id": null,
+            "expires_in_seconds": null,
+            "exp": now_utc_ms() + 60_000
+        }),
+    );
+    let mut tampered = bob_ticket.clone();
+    tampered.replace_range(..1, if tampered.starts_with('a') { "b" } else { "a" });
+
+    assert_eq!(
+        srv.client
+            .post(format!("{}/api/v1/upload/presign/complete", srv.base_url))
+            .json(&json!({ "upload_ticket": bob_ticket }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        srv.client
+            .post(format!("{}/api/v1/upload/presign/complete", srv.base_url))
+            .header(header::COOKIE, &alice_cookie)
+            .json(&json!({ "upload_ticket": bob_ticket }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        srv.client
+            .post(format!("{}/api/v1/upload/presign/complete", srv.base_url))
+            .header(header::AUTHORIZATION, format!("Bearer {alice_read}"))
+            .json(&json!({ "upload_ticket": bob_ticket }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        srv.client
+            .post(format!("{}/api/v1/upload/presign/complete", srv.base_url))
+            .header(header::COOKIE, &alice_cookie)
+            .header("x-csrf-token", &alice_csrf)
+            .json(&json!({ "upload_ticket": tampered }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        srv.client
+            .post(format!("{}/api/v1/upload/presign/complete", srv.base_url))
+            .header(header::COOKIE, &alice_cookie)
+            .header("x-csrf-token", &alice_csrf)
+            .json(&json!({ "upload_ticket": expired_ticket }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::GONE
+    );
+    assert_eq!(
+        srv.client
+            .post(format!("{}/api/v1/upload/presign/complete", srv.base_url))
+            .header(header::COOKIE, &alice_cookie)
+            .header("x-csrf-token", &alice_csrf)
+            .json(&json!({ "upload_ticket": bob_ticket }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+}
+
+#[tokio::test]
+async fn presign_complete_validates_cleans_up_dedups_and_blocks_replay() {
+    let srv = TestServer::start("presign-mock-backend", false).await;
+    let (admin_cookie, admin_csrf) = srv.setup_admin().await;
+    srv.set_group_config(
+        &admin_cookie,
+        &admin_csrf,
+        DEFAULT_USER_GROUP_ID,
+        non_mutating_group_cfg(8192, &["image/png", "image/jpeg"]),
+    )
+    .await;
+
+    let alice_id = srv
+        .create_user(&admin_cookie, &admin_csrf, "alice", "AlicePass!12345")
+        .await;
+    srv.create_user(&admin_cookie, &admin_csrf, "bob", "BobPass!1234567")
+        .await;
+    let (alice_cookie, alice_csrf) = srv.login("alice", "AlicePass!12345").await;
+    let (bob_cookie, bob_csrf) = srv.login("bob", "BobPass!1234567").await;
+    let album_id = srv.create_album(&alice_cookie, &alice_csrf, "Direct").await;
+    let alice_tok = srv
+        .create_token(&alice_cookie, &alice_csrf, &["upload"])
+        .await;
+    let bob_tok = srv
+        .create_token(&bob_cookie, &bob_csrf, &["upload"])
+        .await;
+    let alice_headers = bearer_headers(&alice_tok);
+    let bob_headers = bearer_headers(&bob_tok);
+
+    let backend = MockPresignBackend::new(1);
+    let png = make_png(20, 20, 42);
+    let expected_b3 = blake3::hash(&png).to_hex().to_string();
+
+    // 1. Issue valid presign ticket; verify server-controlled key has no raw filename.
+    let presigned = execute_presign_with_backend(
+        &srv.state,
+        &alice_headers,
+        PresignUploadRequest {
+            filename: "../../secret-name.png".to_string(),
+            mime: "image/png".to_string(),
+            size: png.len() as u64,
+            strategy_id: None,
+            album_id: Some(ShortId::parse(&album_id).unwrap()),
+            visibility: Some(ImageVisibility::Private),
+            expires_in_seconds: Some(3600),
+        },
+        "/api/v1/upload/presign",
+        "trace-p1",
+        backend.clone(),
+    )
+    .await
+    .expect("presign ok");
+    let key1 = backend.last_key();
+    assert_eq!(presigned.method, "PUT");
+    assert_eq!(
+        presigned.headers.get("Content-Type").map(String::as_str),
+        Some("image/png")
+    );
+    assert!(!key1.contains("secret-name"));
+    assert!(key1.ends_with(".png"));
+
+    // 2. Completing before object exists returns 404.
+    let missing_err = execute_presign_complete_with_backend(
+        &srv.state,
+        &alice_headers,
+        "203.0.113.20",
+        CompletePresignUploadRequest {
+            upload_ticket: presigned.upload_ticket.clone(),
+        },
+        "/api/v1/upload/presign/complete",
+        "trace-missing",
+        backend.clone(),
+    )
+    .await
+    .expect_err("missing object must fail");
+    assert_eq!(missing_err.code, ApiErrorCode::NotFound);
+
+    // 3. Upload real PNG to mock backend; verify cross-user, tampered, expired do NOT delete it.
+    backend.put_raw(&key1, png.clone());
+    let cross_err = execute_presign_complete_with_backend(
+        &srv.state,
+        &bob_headers,
+        "203.0.113.21",
+        CompletePresignUploadRequest {
+            upload_ticket: presigned.upload_ticket.clone(),
+        },
+        "/api/v1/upload/presign/complete",
+        "trace-cross",
+        backend.clone(),
+    )
+    .await
+    .expect_err("cross user must fail");
+    assert_eq!(cross_err.code, ApiErrorCode::Forbidden);
+    assert!(backend.contains(&key1));
+
+    // 4. Valid completion commits object + image + album + generate_variants job + audit source.
+    let data1 = execute_presign_complete_with_backend(
+        &srv.state,
+        &alice_headers,
+        "203.0.113.20",
+        CompletePresignUploadRequest {
+            upload_ticket: presigned.upload_ticket.clone(),
+        },
+        "/api/v1/upload/presign/complete",
+        "trace-c1",
+        backend.clone(),
+    )
+    .await
+    .expect("complete ok");
+    assert!(!data1.deduplicated);
+    assert_eq!(data1.filename, "secret-name.png");
+    assert_eq!(data1.blake3, expected_b3);
+    assert_eq!(data1.width, Some(20));
+    assert_eq!(data1.height, Some(20));
+    assert_eq!(data1.visibility, ImageVisibility::Private);
+    assert!(data1.expires_at.is_some());
+
+    let img1_rec = srv
+        .state
+        .repos
+        .images
+        .find_by_short_id(data1.id.as_str())
+        .await
+        .unwrap()
+        .unwrap();
+    let jobs = srv
+        .state
+        .repos
+        .jobs
+        .list(None, None, xlmage_core::Pagination::new(10, 0))
+        .await
+        .unwrap();
+    assert_eq!(jobs.total, 1);
+
+    let audit = srv
+        .state
+        .repos
+        .audit_logs
+        .list(
+            &xlmage_core::AuditLogFilter {
+                action: Some("image.upload".to_string()),
+                target_id: Some(data1.id.to_string()),
+                ..Default::default()
+            },
+            xlmage_core::Pagination::new(10, 0),
+        )
+        .await
+        .unwrap();
+    assert_eq!(audit.total, 1);
+    assert_eq!(audit.items[0].details_json["source"], "presign_put");
+
+    // 5. Replay of completed ticket returns 409 Conflict and MUST NOT delete live key1.
+    let replay_err = execute_presign_complete_with_backend(
+        &srv.state,
+        &alice_headers,
+        "203.0.113.20",
+        CompletePresignUploadRequest {
+            upload_ticket: presigned.upload_ticket.clone(),
+        },
+        "/api/v1/upload/presign/complete",
+        "trace-replay",
+        backend.clone(),
+    )
+    .await
+    .expect_err("replay must fail");
+    assert_eq!(replay_err.code, ApiErrorCode::Conflict);
+    assert!(backend.contains(&key1));
+
+    // 6. Dedup hit on a second presigned upload deletes redundant key2 and bumps ref_count to 2.
+    let presigned2 = execute_presign_with_backend(
+        &srv.state,
+        &alice_headers,
+        PresignUploadRequest {
+            filename: "dup.png".to_string(),
+            mime: "image/png".to_string(),
+            size: png.len() as u64,
+            strategy_id: None,
+            album_id: Some(ShortId::parse(&album_id).unwrap()),
+            visibility: Some(ImageVisibility::Public),
+            expires_in_seconds: None,
+        },
+        "/api/v1/upload/presign",
+        "trace-p2",
+        backend.clone(),
+    )
+    .await
+    .expect("presign2 ok");
+    let key2 = backend.last_key();
+    assert_ne!(key1, key2);
+    backend.put_raw(&key2, png.clone());
+    let data2 = execute_presign_complete_with_backend(
+        &srv.state,
+        &alice_headers,
+        "203.0.113.20",
+        CompletePresignUploadRequest {
+            upload_ticket: presigned2.upload_ticket,
+        },
+        "/api/v1/upload/presign/complete",
+        "trace-c2",
+        backend.clone(),
+    )
+    .await
+    .expect("dedup complete ok");
+    assert!(data2.deduplicated);
+    assert!(backend.contains(&key1));
+    assert!(!backend.contains(&key2));
+    assert!(backend.deleted_keys().contains(&key2));
+    assert_eq!(
+        srv.state
+            .repos
+            .storage_objects
+            .find_by_id(img1_rec.object_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .ref_count,
+        2
+    );
+
+    // 7. Oversized object in head() -> 413 and deleted from backend.
+    let p_big = execute_presign_with_backend(
+        &srv.state,
+        &alice_headers,
+        PresignUploadRequest {
+            filename: "big.png".to_string(),
+            mime: "image/png".to_string(),
+            size: 100,
+            strategy_id: None,
+            album_id: None,
+            visibility: None,
+            expires_in_seconds: None,
+        },
+        "/api/v1/upload/presign",
+        "trace-big",
+        backend.clone(),
+    )
+    .await
+    .unwrap();
+    let key_big = backend.last_key();
+    backend.put_raw(&key_big, vec![0x89; 9000]);
+    let big_err = execute_presign_complete_with_backend(
+        &srv.state,
+        &alice_headers,
+        "203.0.113.20",
+        CompletePresignUploadRequest {
+            upload_ticket: p_big.upload_ticket,
+        },
+        "/api/v1/upload/presign/complete",
+        "trace-big-c",
+        backend.clone(),
+    )
+    .await
+    .expect_err("oversized head must fail");
+    assert_eq!(big_err.code, ApiErrorCode::FileTooLarge);
+    assert!(!backend.contains(&key_big));
+
+    // 8. Spoofed small head() with oversized stream -> 413 and deleted from backend.
+    let p_spoof = execute_presign_with_backend(
+        &srv.state,
+        &alice_headers,
+        PresignUploadRequest {
+            filename: "spoof.png".to_string(),
+            mime: "image/png".to_string(),
+            size: 100,
+            strategy_id: None,
+            album_id: None,
+            visibility: None,
+            expires_in_seconds: None,
+        },
+        "/api/v1/upload/presign",
+        "trace-spoof",
+        backend.clone(),
+    )
+    .await
+    .unwrap();
+    let key_spoof = backend.last_key();
+    backend.put_raw(&key_spoof, vec![0x89; 9000]);
+    backend.set_spoof_head_size(Some(100));
+    let spoof_err = execute_presign_complete_with_backend(
+        &srv.state,
+        &alice_headers,
+        "203.0.113.20",
+        CompletePresignUploadRequest {
+            upload_ticket: p_spoof.upload_ticket,
+        },
+        "/api/v1/upload/presign/complete",
+        "trace-spoof-c",
+        backend.clone(),
+    )
+    .await
+    .expect_err("oversized stream must fail");
+    backend.set_spoof_head_size(None);
+    assert_eq!(spoof_err.code, ApiErrorCode::FileTooLarge);
+    assert!(!backend.contains(&key_spoof));
+
+    // 9. Fake MIME (HTML bytes) and MIME confusion (JPEG bytes for PNG ticket) -> 415 & deleted.
+    for payload in [b"<html>fake</html>".to_vec(), make_jpeg(16, 16)] {
+        let p_fake = execute_presign_with_backend(
+            &srv.state,
+            &alice_headers,
+            PresignUploadRequest {
+                filename: "fake.png".to_string(),
+                mime: "image/png".to_string(),
+                size: payload.len() as u64,
+                strategy_id: None,
+                album_id: None,
+                visibility: None,
+                expires_in_seconds: None,
+            },
+            "/api/v1/upload/presign",
+            "trace-fake",
+            backend.clone(),
+        )
+        .await
+        .unwrap();
+        let key_fake = backend.last_key();
+        backend.put_raw(&key_fake, payload);
+        let err = execute_presign_complete_with_backend(
+            &srv.state,
+            &alice_headers,
+            "203.0.113.20",
+            CompletePresignUploadRequest {
+                upload_ticket: p_fake.upload_ticket,
+            },
+            "/api/v1/upload/presign/complete",
+            "trace-fake-c",
+            backend.clone(),
+        )
+        .await
+        .expect_err("fake mime must fail");
+        assert_eq!(err.code, ApiErrorCode::MimeNotAllowed);
+        assert!(!backend.contains(&key_fake));
+    }
+
+    // 10. Corrupted image with PNG magic signature -> 422 and deleted from backend.
+    let p_corrupt = execute_presign_with_backend(
+        &srv.state,
+        &alice_headers,
+        PresignUploadRequest {
+            filename: "bad.png".to_string(),
+            mime: "image/png".to_string(),
+            size: 32,
+            strategy_id: None,
+            album_id: None,
+            visibility: None,
+            expires_in_seconds: None,
+        },
+        "/api/v1/upload/presign",
+        "trace-corrupt",
+        backend.clone(),
+    )
+    .await
+    .unwrap();
+    let key_corrupt = backend.last_key();
+    let mut corrupt = b"\x89PNG\r\n\x1a\n".to_vec();
+    corrupt.extend_from_slice(&[0u8; 24]);
+    backend.put_raw(&key_corrupt, corrupt);
+    let corrupt_err = execute_presign_complete_with_backend(
+        &srv.state,
+        &alice_headers,
+        "203.0.113.20",
+        CompletePresignUploadRequest {
+            upload_ticket: p_corrupt.upload_ticket,
+        },
+        "/api/v1/upload/presign/complete",
+        "trace-corrupt-c",
+        backend.clone(),
+    )
+    .await
+    .expect_err("corrupt png must fail");
+    assert_eq!(corrupt_err.code, ApiErrorCode::InvalidImage);
+    assert!(!backend.contains(&key_corrupt));
+
+    // 11. Policy switched to mutating between presign and complete -> 409 and deleted.
+    let p_mut = execute_presign_with_backend(
+        &srv.state,
+        &alice_headers,
+        PresignUploadRequest {
+            filename: "late.png".to_string(),
+            mime: "image/png".to_string(),
+            size: png.len() as u64,
+            strategy_id: None,
+            album_id: None,
+            visibility: None,
+            expires_in_seconds: None,
+        },
+        "/api/v1/upload/presign",
+        "trace-late",
+        backend.clone(),
+    )
+    .await
+    .unwrap();
+    let key_mut = backend.last_key();
+    backend.put_raw(&key_mut, png);
+    srv.set_group_config(
+        &admin_cookie,
+        &admin_csrf,
+        DEFAULT_USER_GROUP_ID,
+        json!({
+            "can_upload": true,
+            "max_file_bytes": 8192,
+            "allowed_mimes": ["image/png", "image/jpeg"],
+            "max_concurrency": 3,
+            "rate_per_minute": 60,
+            "rate_per_hour": 300,
+            "rate_per_day": 1000,
+            "strip_exif": true,
+            "save_format": "original",
+            "save_quality": 85
+        }),
+    )
+    .await;
+    let mut_err = execute_presign_complete_with_backend(
+        &srv.state,
+        &alice_headers,
+        "203.0.113.20",
+        CompletePresignUploadRequest {
+            upload_ticket: p_mut.upload_ticket,
+        },
+        "/api/v1/upload/presign/complete",
+        "trace-late-c",
+        backend.clone(),
+    )
+    .await
+    .expect_err("mutating policy after presign must fail");
+    assert_eq!(mut_err.code, ApiErrorCode::Conflict);
+    assert!(!backend.contains(&key_mut));
+
+    // Sanity: alice_id used cleanly.
+    assert!(alice_id > 0);
+    assert_eq!(count_temp_upload_files(&srv.ws), 0);
 }
