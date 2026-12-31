@@ -390,7 +390,7 @@ pub async fn handle_delete_object(state: &AppState, object_id: i64) -> Result<()
     let Some(obj) = state.repos.storage_objects.find_by_id(object_id).await? else {
         return Ok(());
     };
-    if obj.state == StorageObjectState::Deleted {
+    if obj.state != StorageObjectState::Deleting {
         return Ok(());
     }
 

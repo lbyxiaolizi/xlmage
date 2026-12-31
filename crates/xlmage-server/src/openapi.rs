@@ -166,6 +166,14 @@ fn doc_batch_update_images() {}
 #[allow(dead_code)]
 fn doc_batch_delete_images() {}
 
+#[utoipa::path(post, path = "/api/v1/images/batch-restore", tag = "images", responses((status = 200, description = "Batch image restore summary")))]
+#[allow(dead_code)]
+fn doc_batch_restore_images() {}
+
+#[utoipa::path(post, path = "/api/v1/images/{short_id}/restore", tag = "images", params(("short_id" = String, Path, description = "Image short ID")), responses((status = 200, description = "Deleted image restored"), (status = 404, description = "Deleted image not found", body = ProblemDetailsSchema), (status = 409, description = "Object unavailable or deletion already running", body = ProblemDetailsSchema)))]
+#[allow(dead_code)]
+fn doc_restore_image() {}
+
 #[utoipa::path(delete, path = "/api/v1/images/by-token/{token}", tag = "images", params(("token" = String, Path, description = "Opaque deletion token")), responses((status = 200, description = "Image deleted"), (status = 404, description = "Not found", body = ProblemDetailsSchema)))]
 #[allow(dead_code)]
 fn doc_delete_by_token() {}
@@ -278,6 +286,8 @@ fn doc_admin_settings() {}
         doc_delete_image,
         doc_batch_update_images,
         doc_batch_delete_images,
+        doc_batch_restore_images,
+        doc_restore_image,
         doc_delete_by_token,
         doc_list_albums,
         doc_create_album,

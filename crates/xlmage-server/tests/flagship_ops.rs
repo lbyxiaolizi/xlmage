@@ -112,10 +112,10 @@ impl TestServer {
                 enabled: false,
                 concurrency: 1,
                 ttl_sweep_interval_secs: 60,
+                delete_grace_period_secs,
             },
             ..AppConfig::default()
         };
-        let _ = delete_grace_period_secs;
 
         let state = init_state(config).await.expect("init_state");
         let router = build_router(state.clone());
@@ -692,4 +692,373 @@ async fn stats_overview_enforces_scope_and_computes_active_dedup_metrics() {
     assert_eq!(g["dedup_ratio_pct"], 25.0);
     assert!(g["logical_bytes"].as_u64() >= g["physical_bytes"].as_u64());
     assert_eq!(g["by_mime"].as_array().unwrap().len(), 2);
+}
+
+async fn upload_png_multipart(
+    client: &Client,
+    base_url: &str,
+    cookie: &str,
+    csrf: &str,
+    filename: &str,
+    bytes: Vec<u8>,
+) -> Value {
+    let form = reqwest::multipart::Form::new().part(
+        "file",
+        reqwest::multipart::Part::bytes(bytes)
+            .file_name(filename.to_string())
+            .mime_str("image/png")
+            .unwrap(),
+    );
+    let resp = client
+        .post(format!("{base_url}/api/v1/upload"))
+        .header(header::COOKIE, cookie)
+        .header("x-csrf-token", csrf)
+        .multipart(form)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    resp.json::<Value>().await.unwrap()["data"].clone()
+}
+
+#[tokio::test]
+async fn trash_grace_period_restore_collision_conflict_batch_and_worker_guard() {
+    use xlmage_core::model::Pagination;
+    use xlmage_server::worker::handle_delete_object;
+    use xlmage_shared::{JobState, JobType, StorageObjectState};
+
+    let srv = TestServer::start("trash-restore", 3600).await;
+    srv.setup_admin().await;
+    let alice_id = srv
+        .create_user("alice", "alice@example.com", "AlicePass123!")
+        .await;
+    let _bob_id = srv
+        .create_user("bob", "bob@example.com", "BobPass123!")
+        .await;
+    let (alice_cookie, alice_csrf) = srv.login("alice", "AlicePass123!").await;
+    let (bob_cookie, bob_csrf) = srv.login("bob", "BobPass123!").await;
+
+    let png_a = make_png(16, 16, 20, 80, 140);
+    let uploaded_a = upload_png_multipart(
+        &srv.client,
+        &srv.base_url,
+        &alice_cookie,
+        &alice_csrf,
+        "a.png",
+        png_a.clone(),
+    )
+    .await;
+    let id_a = uploaded_a["id"].as_str().unwrap().to_string();
+
+    // Create a share link for image A (must stay revoked after restore).
+    let share_resp = srv
+        .client
+        .post(format!("{}/api/v1/shares", srv.base_url))
+        .header(header::COOKIE, &alice_cookie)
+        .header("x-csrf-token", &alice_csrf)
+        .json(&json!({ "target_type": "image", "target_id": id_a }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(share_resp.status(), StatusCode::CREATED);
+    let share_code = share_resp.json::<Value>().await.unwrap()["data"]["code"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let rec_a = srv
+        .state
+        .repos
+        .images
+        .find_by_short_id(&id_a)
+        .await
+        .unwrap()
+        .unwrap();
+    let obj_a1_id = rec_a.object_id;
+
+    // Delete image A -> delete_object job scheduled in future (~3600s), /r/{id_a} returns 404.
+    let before_del = now_utc_ms();
+    let del_resp = srv
+        .client
+        .delete(format!("{}/api/v1/images/{id_a}", srv.base_url))
+        .header(header::COOKIE, &alice_cookie)
+        .header("x-csrf-token", &alice_csrf)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del_resp.status(), StatusCode::OK);
+
+    let r = srv
+        .client
+        .get(format!("{}/r/{id_a}", srv.base_url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::NOT_FOUND);
+
+    let del_jobs = srv
+        .state
+        .repos
+        .jobs
+        .list(
+            Some(JobState::Queued),
+            Some(JobType::DeleteObject),
+            Pagination::new(10, 0),
+        )
+        .await
+        .unwrap();
+    assert_eq!(del_jobs.total, 1);
+    assert!(
+        del_jobs.items[0].run_after >= before_del + 3_500_000,
+        "delete_object run_after should honor delete_grace_period_secs=3600"
+    );
+
+    // Restore image A within grace window -> 200 OK, job cancelled, image readable, share stays revoked.
+    let restore_resp = srv
+        .client
+        .post(format!("{}/api/v1/images/{id_a}/restore", srv.base_url))
+        .header(header::COOKIE, &alice_cookie)
+        .header("x-csrf-token", &alice_csrf)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(restore_resp.status(), StatusCode::OK);
+    let restore_json: Value = restore_resp.json().await.unwrap();
+    assert_eq!(restore_json["data"]["object_reactivated"], true);
+    assert_eq!(restore_json["data"]["job_cancelled"], true);
+
+    // Worker safety guard: handle_delete_object MUST skip an object reverted to `active`.
+    handle_delete_object(&srv.state, obj_a1_id)
+        .await
+        .expect("worker skips active object");
+    let obj_a1_after = srv
+        .state
+        .repos
+        .storage_objects
+        .find_by_id(obj_a1_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(obj_a1_after.state, StorageObjectState::Active);
+
+    let media_resp = srv
+        .client
+        .get(format!("{}/r/{id_a}", srv.base_url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(media_resp.status(), StatusCode::OK);
+
+    let share_after = srv
+        .state
+        .repos
+        .share_links
+        .find_by_code(&share_code)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(share_after.revoked_at.is_some());
+
+    // Delete A again, re-upload identical PNG (creates obj_a2), restore A -> repoints to obj_a2 cleanly.
+    let del_resp2 = srv
+        .client
+        .delete(format!("{}/api/v1/images/{id_a}", srv.base_url))
+        .header(header::COOKIE, &alice_cookie)
+        .header("x-csrf-token", &alice_csrf)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del_resp2.status(), StatusCode::OK);
+
+    let reup = upload_png_multipart(
+        &srv.client,
+        &srv.base_url,
+        &alice_cookie,
+        &alice_csrf,
+        "a-reupload.png",
+        png_a,
+    )
+    .await;
+    let id_reup = reup["id"].as_str().unwrap().to_string();
+    let rec_reup = srv
+        .state
+        .repos
+        .images
+        .find_by_short_id(&id_reup)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_ne!(rec_reup.object_id, obj_a1_id);
+
+    let restore_collision = srv
+        .client
+        .post(format!("{}/api/v1/images/{id_a}/restore", srv.base_url))
+        .header(header::COOKIE, &alice_cookie)
+        .header("x-csrf-token", &alice_csrf)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(restore_collision.status(), StatusCode::OK);
+    let rc_json: Value = restore_collision.json().await.unwrap();
+    assert_eq!(rc_json["data"]["object_reactivated"], false);
+    assert_eq!(rc_json["data"]["job_cancelled"], false);
+    assert_eq!(
+        srv.state
+            .repos
+            .images
+            .find_by_short_id(&id_a)
+            .await
+            .unwrap()
+            .unwrap()
+            .object_id,
+        rec_reup.object_id
+    );
+
+    // Upload image B (Alice) and image C (Bob), delete both, test running job -> 409 and batch-restore skipping.
+    let uploaded_b = upload_png_multipart(
+        &srv.client,
+        &srv.base_url,
+        &alice_cookie,
+        &alice_csrf,
+        "b.png",
+        make_png(12, 12, 100, 10, 200),
+    )
+    .await;
+    let id_b = uploaded_b["id"].as_str().unwrap().to_string();
+    let uploaded_c = upload_png_multipart(
+        &srv.client,
+        &srv.base_url,
+        &bob_cookie,
+        &bob_csrf,
+        "c.png",
+        make_png(12, 12, 200, 50, 10),
+    )
+    .await;
+    let id_c = uploaded_c["id"].as_str().unwrap().to_string();
+
+    let uploaded_d = upload_png_multipart(
+        &srv.client,
+        &srv.base_url,
+        &alice_cookie,
+        &alice_csrf,
+        "d.png",
+        make_png(14, 14, 5, 220, 90),
+    )
+    .await;
+    let id_d = uploaded_d["id"].as_str().unwrap().to_string();
+
+    for (cookie, csrf, id) in [
+        (&alice_cookie, &alice_csrf, &id_b),
+        (&bob_cookie, &bob_csrf, &id_c),
+        (&alice_cookie, &alice_csrf, &id_d),
+    ] {
+        let r = srv
+            .client
+            .delete(format!("{}/api/v1/images/{id}", srv.base_url))
+            .header(header::COOKIE, cookie)
+            .header("x-csrf-token", csrf)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+    }
+
+    // Mark image D's delete job as running by claiming it at future timestamp -> restore returns 409.
+    let rec_d = srv
+        .state
+        .repos
+        .images
+        .find_by_short_id(&id_d)
+        .await
+        .unwrap()
+        .unwrap();
+    let all_del = srv
+        .state
+        .repos
+        .jobs
+        .claim_next_jobs("sim-worker", 20, 60_000, now_utc_ms() + 10_000_000)
+        .await
+        .unwrap();
+    let d_job_id = all_del
+        .iter()
+        .find(|j| {
+            j.job_type == JobType::DeleteObject
+                && j.payload_json["object_id"].as_i64() == Some(rec_d.object_id)
+        })
+        .expect("d delete job")
+        .id;
+    // Requeue non-D jobs so B stays restorable!
+    for j in all_del {
+        if j.id != d_job_id {
+            let _ = srv
+                .state
+                .repos
+                .jobs
+                .fail_with_backoff(j.id, "sim-worker", "release", now_utc_ms(), now_utc_ms())
+                .await;
+        }
+    }
+
+    let r_conflict = srv
+        .client
+        .post(format!("{}/api/v1/images/{id_d}/restore", srv.base_url))
+        .header(header::COOKIE, &alice_cookie)
+        .header("x-csrf-token", &alice_csrf)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_conflict.status(), StatusCode::CONFLICT);
+
+    // Batch restore: id_b (deleted, owned -> ok), id_a (active -> skip), id_c (foreign -> skip),
+    // missing ID (-> skip), id_d (running delete -> skip).
+    let batch_resp = srv
+        .client
+        .post(format!("{}/api/v1/images/batch-restore", srv.base_url))
+        .header(header::COOKIE, &alice_cookie)
+        .header("x-csrf-token", &alice_csrf)
+        .json(&json!({
+            "image_ids": [id_b, id_a, id_c, "noSuchImg001", id_d]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(batch_resp.status(), StatusCode::OK);
+    let batch_json: Value = batch_resp.json().await.unwrap();
+    assert_eq!(batch_json["data"]["requested"], 5);
+    assert_eq!(batch_json["data"]["succeeded"], 1);
+    assert_eq!(batch_json["data"]["skipped"], 4);
+    assert_eq!(batch_json["data"]["succeeded_ids"], json!([id_b]));
+
+    // Audit records exist for both single and batch restore.
+    let single_audits = srv
+        .state
+        .repos
+        .audit_logs
+        .list(
+            &AuditLogFilter {
+                actor_id: Some(alice_id),
+                action: Some("image.restore".to_string()),
+                ..Default::default()
+            },
+            Pagination::new(10, 0),
+        )
+        .await
+        .unwrap();
+    assert_eq!(single_audits.total, 2);
+
+    let batch_audits = srv
+        .state
+        .repos
+        .audit_logs
+        .list(
+            &AuditLogFilter {
+                actor_id: Some(alice_id),
+                action: Some("image.batch_restore".to_string()),
+                ..Default::default()
+            },
+            Pagination::new(10, 0),
+        )
+        .await
+        .unwrap();
+    assert_eq!(batch_audits.total, 1);
 }

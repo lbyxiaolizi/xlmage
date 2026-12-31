@@ -31,9 +31,9 @@ pub use model::{
     GroupStrategy, ImageFilter, ImageRecord, ImageVariant, ImageWithObject, Job, JobFailureOutcome,
     JobPayload, MimeStats, NewAlbum, NewApiToken, NewAuditLog, NewImageRecord, NewImageVariant,
     NewJob, NewRoleGroup, NewSession, NewShareLink, NewStorageObject, NewStorageStrategy, NewUser,
-    OwnerScope, Page, Pagination, RoleGroup, Session, Setting, ShareLink, StorageObject,
-    StorageStatsOverview, StorageStrategy, StrategyStats, UpdateAlbum, UpdateImageRecord,
-    UpdateRoleGroup, UpdateStorageStrategy, UpdateUser, User,
+    OwnerScope, Page, Pagination, RestoreImageOutcome, RoleGroup, Session, Setting, ShareLink,
+    StorageObject, StorageStatsOverview, StorageStrategy, StrategyStats, UpdateAlbum,
+    UpdateImageRecord, UpdateRoleGroup, UpdateStorageStrategy, UpdateUser, User,
 };
 pub use moderation::{ModerationInput, ModerationProvider, ModerationVerdict, NoopModerationProvider};
 pub use rate_limit::{

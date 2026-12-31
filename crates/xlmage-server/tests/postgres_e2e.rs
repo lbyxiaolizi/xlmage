@@ -264,6 +264,7 @@ async fn postgres_full_e2e_dedup_album_password_share_and_refcount_gc() {
             enabled: false,
             concurrency: 1,
             ttl_sweep_interval_secs: 60,
+            delete_grace_period_secs: 0,
         },
         ..AppConfig::default()
     };

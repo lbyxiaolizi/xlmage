@@ -528,6 +528,22 @@ pub enum DeleteImageOutcome {
     NotFoundOrInvalidState,
 }
 
+/// Outcome of the atomic trash restore transaction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RestoreImageOutcome {
+    Restored {
+        image_id: i64,
+        object_id: i64,
+        object_reactivated: bool,
+        job_cancelled: bool,
+    },
+    NotFoundOrInvalidState,
+    /// Backing storage object is missing or already physically `deleted`.
+    ObjectUnavailable,
+    /// A `delete_object` job for the backing object is already `running`.
+    ObjectDeletionInProgress,
+}
+
 /// Active-cohort storage breakdown per storage strategy.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StrategyStats {

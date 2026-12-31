@@ -9,8 +9,8 @@ use xlmage_core::CoreError;
 use xlmage_core::model::{
     Album, AlbumImage, DeleteImageOutcome, ImageFilter, ImageRecord, ImageWithObject, Job,
     JobPayload, MimeStats, NewAlbum, NewImageRecord, NewJob, NewShareLink, NewStorageObject,
-    OwnerScope, Page, Pagination, ShareLink, StorageObject, StorageStatsOverview, StrategyStats,
-    UpdateAlbum, UpdateImageRecord,
+    OwnerScope, Page, Pagination, RestoreImageOutcome, ShareLink, StorageObject,
+    StorageStatsOverview, StrategyStats, UpdateAlbum, UpdateImageRecord,
 };
 use xlmage_core::repo::{AlbumRepo, ImageRepo, ShareLinkRepo};
 use xlmage_shared::{
@@ -1069,11 +1069,12 @@ impl ImageRepo for SqliteImageRepo {
         Ok(Some(map_image_row(&updated_row)?))
     }
 
-    async fn soft_delete_and_release_object(
+    async fn soft_delete_with_grace(
         &self,
         image_id: i64,
         owner_scope: OwnerScope,
         now_ms: TimestampMs,
+        delete_grace_ms: i64,
     ) -> Result<DeleteImageOutcome, CoreError> {
         let mut tx = begin_immediate(&self.write_pool).await?;
 
@@ -1140,6 +1141,7 @@ impl ImageRepo for SqliteImageRepo {
         .await
         .map_err(map_sqlx_error)?;
 
+        let run_after = now_ms.saturating_add(delete_grace_ms.max(0));
         let (object_marked_deleting, delete_job_id) = match obj_row {
             Some(row) => {
                 let ref_count: i64 = row.try_get("ref_count").map_err(map_sqlx_error)?;
@@ -1158,7 +1160,7 @@ impl ImageRepo for SqliteImageRepo {
                     )
                     .bind(JobType::DeleteObject.as_str())
                     .bind(&payload_json)
-                    .bind(now_ms)
+                    .bind(run_after)
                     .bind(now_ms)
                     .bind(now_ms)
                     .fetch_one(&mut *tx)
@@ -1185,6 +1187,184 @@ impl ImageRepo for SqliteImageRepo {
             object_id,
             object_marked_deleting,
             delete_job_id,
+        })
+    }
+
+    async fn restore_image(
+        &self,
+        image_id: i64,
+        owner_scope: OwnerScope,
+        now_ms: TimestampMs,
+    ) -> Result<RestoreImageOutcome, CoreError> {
+        let mut tx = begin_immediate(&self.write_pool).await?;
+
+        let img_row = match owner_scope {
+            Some(owner_id) => {
+                sqlx::query(
+                    "SELECT object_id FROM images
+                    WHERE id = ? AND owner_id = ? AND state = 'deleted'",
+                )
+                .bind(image_id)
+                .bind(owner_id)
+                .fetch_optional(&mut *tx)
+                .await
+            }
+            None => {
+                sqlx::query("SELECT object_id FROM images WHERE id = ? AND state = 'deleted'")
+                    .bind(image_id)
+                    .fetch_optional(&mut *tx)
+                    .await
+            }
+        }
+        .map_err(map_sqlx_error)?;
+
+        let Some(img_row) = img_row else {
+            return Ok(RestoreImageOutcome::NotFoundOrInvalidState);
+        };
+        let object_id: i64 = img_row.try_get("object_id").map_err(map_sqlx_error)?;
+
+        let obj_row = sqlx::query(
+            "SELECT owner_id, strategy_id, blake3, state FROM storage_objects WHERE id = ?",
+        )
+        .bind(object_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(map_sqlx_error)?;
+        let Some(obj_row) = obj_row else {
+            return Ok(RestoreImageOutcome::ObjectUnavailable);
+        };
+        let obj_owner_id: Option<i64> = obj_row.try_get("owner_id").map_err(map_sqlx_error)?;
+        let strategy_id: i64 = obj_row.try_get("strategy_id").map_err(map_sqlx_error)?;
+        let blake3: String = obj_row.try_get("blake3").map_err(map_sqlx_error)?;
+        let state_raw: String = obj_row.try_get("state").map_err(map_sqlx_error)?;
+        let obj_state = parse_enum::<StorageObjectState>("storage_objects.state", &state_raw)?;
+
+        let mut target_object_id = object_id;
+        let mut object_reactivated = false;
+        let mut job_cancelled = false;
+
+        match obj_state {
+            StorageObjectState::Active => {
+                let bumped = sqlx::query(
+                    "UPDATE storage_objects
+                    SET ref_count = ref_count + 1, updated_at = ?
+                    WHERE id = ? AND state = 'active'",
+                )
+                .bind(now_ms)
+                .bind(object_id)
+                .execute(&mut *tx)
+                .await
+                .map_err(map_sqlx_error)?;
+                if bumped.rows_affected() != 1 {
+                    return Ok(RestoreImageOutcome::ObjectUnavailable);
+                }
+            }
+            StorageObjectState::Deleting => {
+                // Guard against uq_storage_objects_dedup BEFORE cancelling obj1's delete job:
+                // if the user re-uploaded identical bytes creating active obj2, repoint to obj2
+                // and leave obj1 deleting with its delete job untouched.
+                let collision_id: Option<i64> = match obj_owner_id {
+                    Some(owner) => sqlx::query_scalar(
+                        "SELECT id FROM storage_objects
+                        WHERE owner_id = ? AND strategy_id = ? AND blake3 = ?
+                          AND state = 'active' AND id != ?
+                        LIMIT 1",
+                    )
+                    .bind(owner)
+                    .bind(strategy_id)
+                    .bind(&blake3)
+                    .bind(object_id)
+                    .fetch_optional(&mut *tx)
+                    .await
+                    .map_err(map_sqlx_error)?,
+                    None => None,
+                };
+
+                if let Some(obj2_id) = collision_id {
+                    let bumped = sqlx::query(
+                        "UPDATE storage_objects
+                        SET ref_count = ref_count + 1, updated_at = ?
+                        WHERE id = ? AND state = 'active'",
+                    )
+                    .bind(now_ms)
+                    .bind(obj2_id)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(map_sqlx_error)?;
+                    if bumped.rows_affected() != 1 {
+                        return Ok(RestoreImageOutcome::ObjectUnavailable);
+                    }
+                    target_object_id = obj2_id;
+                } else {
+                    let running: Option<i64> = sqlx::query_scalar(
+                        "SELECT id FROM jobs
+                        WHERE job_type = 'delete_object' AND state = 'running'
+                          AND json_extract(payload_json, '$.kind') = 'delete_object'
+                          AND CAST(json_extract(payload_json, '$.object_id') AS INTEGER) = ?
+                        LIMIT 1",
+                    )
+                    .bind(object_id)
+                    .fetch_optional(&mut *tx)
+                    .await
+                    .map_err(map_sqlx_error)?;
+                    if running.is_some() {
+                        return Ok(RestoreImageOutcome::ObjectDeletionInProgress);
+                    }
+
+                    let cancelled = sqlx::query(
+                        "UPDATE jobs
+                        SET state = 'done', last_error = 'cancelled: image restored', updated_at = ?
+                        WHERE job_type = 'delete_object' AND state IN ('queued', 'failed')
+                          AND json_extract(payload_json, '$.kind') = 'delete_object'
+                          AND CAST(json_extract(payload_json, '$.object_id') AS INTEGER) = ?",
+                    )
+                    .bind(now_ms)
+                    .bind(object_id)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(map_sqlx_error)?;
+                    job_cancelled = cancelled.rows_affected() > 0;
+
+                    let reactivated = sqlx::query(
+                        "UPDATE storage_objects
+                        SET ref_count = ref_count + 1, state = 'active', updated_at = ?
+                        WHERE id = ? AND state = 'deleting'",
+                    )
+                    .bind(now_ms)
+                    .bind(object_id)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(map_sqlx_error)?;
+                    if reactivated.rows_affected() != 1 {
+                        return Ok(RestoreImageOutcome::ObjectUnavailable);
+                    }
+                    object_reactivated = true;
+                }
+            }
+            StorageObjectState::Deleted => {
+                return Ok(RestoreImageOutcome::ObjectUnavailable);
+            }
+        }
+
+        // Leave previously revoked share_links revoked and keep expires_at untouched.
+        sqlx::query(
+            "UPDATE images
+            SET object_id = ?, state = 'active', deleted_at = NULL, updated_at = ?
+            WHERE id = ? AND state = 'deleted'",
+        )
+        .bind(target_object_id)
+        .bind(now_ms)
+        .bind(image_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(map_sqlx_error)?;
+
+        tx.commit().await.map_err(map_sqlx_error)?;
+        Ok(RestoreImageOutcome::Restored {
+            image_id,
+            object_id: target_object_id,
+            object_reactivated,
+            job_cancelled,
         })
     }
 

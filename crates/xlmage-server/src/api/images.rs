@@ -9,7 +9,8 @@ use axum::{Form, Json};
 use serde::Deserialize;
 use xlmage_core::security::{constant_time_eq, sha256_hex};
 use xlmage_core::{
-    CoreError, DeleteImageOutcome, ImageFilter, Pagination, UpdateImageRecord, now_utc_ms,
+    CoreError, DeleteImageOutcome, ImageFilter, Pagination, RestoreImageOutcome, UpdateImageRecord,
+    now_utc_ms,
 };
 use xlmage_shared::{
     ApiResponse, BatchImageIdsRequest, BatchOperationResponse, BatchUpdateImagesRequest,
@@ -376,6 +377,13 @@ pub async fn update_image(
     }
 }
 
+/// Converts `worker.delete_grace_period_secs` to milliseconds without overflowing `i64`.
+pub(crate) fn delete_grace_ms(state: &AppState) -> i64 {
+    i64::try_from(state.config.worker.delete_grace_period_secs)
+        .unwrap_or(i64::MAX / 1_000)
+        .saturating_mul(1_000)
+}
+
 /// `DELETE /api/v1/images/{short_id}` — atomic soft-delete, share revoke & ref-count release.
 pub async fn delete_image(
     State(state): State<AppState>,
@@ -427,7 +435,12 @@ pub async fn delete_image(
     match state
         .repos
         .images
-        .soft_delete_and_release_object(existing.id, auth.owner_scope(), now_utc_ms())
+        .soft_delete_with_grace(
+            existing.id,
+            auth.owner_scope(),
+            now_utc_ms(),
+            delete_grace_ms(&state),
+        )
         .await
     {
         Ok(DeleteImageOutcome::Deleted {
@@ -467,6 +480,201 @@ pub async fn delete_image(
         .into_response(),
         Err(err) => AppError::from_core(err, instance, trace_id).into_response(),
     }
+}
+
+/// `POST /api/v1/images/{short_id}/restore` — atomically restores a soft-deleted image
+/// within the grace window, cancelling queued/failed `delete_object` jobs or repointing on dedup collision.
+pub async fn restore_image(
+    State(state): State<AppState>,
+    Path(raw_short_id): Path<String>,
+    headers: HeaderMap,
+    ext: axum::http::Extensions,
+) -> Response {
+    let trace_id = trace_id_from_ext(&ext);
+    let instance = format!("/api/v1/images/{raw_short_id}/restore");
+    let client_ip = ext
+        .get::<ClientIp>()
+        .map(|c| c.0.to_string())
+        .unwrap_or_else(|| "unknown".to_string());
+
+    let auth = match require_auth_mut(&state, &headers, Permission::Delete, &instance, &trace_id).await {
+        Ok(a) => a,
+        Err(err) => return err.into_response(),
+    };
+    let Ok(short_id) = ShortId::parse(&raw_short_id) else {
+        return AppError::from_core(
+            CoreError::NotFound("image not found".to_string()),
+            instance,
+            trace_id,
+        )
+        .into_response();
+    };
+
+    let existing = match state.repos.images.find_by_short_id(short_id.as_str()).await {
+        Ok(Some(it)) => it,
+        Ok(None) => {
+            return AppError::from_core(
+                CoreError::NotFound("image not found".to_string()),
+                instance,
+                trace_id,
+            )
+            .into_response();
+        }
+        Err(err) => return AppError::from_core(err, instance, trace_id).into_response(),
+    };
+    if !auth.is_admin() && existing.owner_id != Some(auth.user.id) {
+        return AppError::from_core(
+            CoreError::NotFound("image not found".to_string()),
+            instance,
+            trace_id,
+        )
+        .into_response();
+    }
+
+    match state
+        .repos
+        .images
+        .restore_image(existing.id, auth.owner_scope(), now_utc_ms())
+        .await
+    {
+        Ok(RestoreImageOutcome::Restored {
+            object_reactivated,
+            job_cancelled,
+            ..
+        }) => {
+            state.caches.invalidate_public_meta(short_id.as_str()).await;
+            state
+                .record_audit(
+                    Some(auth.user.id),
+                    "image.restore",
+                    Some("image"),
+                    Some(short_id.as_str()),
+                    Some(&client_ip),
+                    serde_json::json!({
+                        "object_reactivated": object_reactivated,
+                        "job_cancelled": job_cancelled,
+                    }),
+                )
+                .await;
+            Json(ApiResponse::ok(
+                "restored",
+                serde_json::json!({
+                    "id": short_id.as_str(),
+                    "object_reactivated": object_reactivated,
+                    "job_cancelled": job_cancelled,
+                }),
+            ))
+            .into_response()
+        }
+        Ok(RestoreImageOutcome::NotFoundOrInvalidState) => AppError::from_core(
+            CoreError::NotFound("deleted image not found".to_string()),
+            instance,
+            trace_id,
+        )
+        .into_response(),
+        Ok(RestoreImageOutcome::ObjectUnavailable) => AppError::from_core(
+            CoreError::Conflict("underlying storage object is no longer available".to_string()),
+            instance,
+            trace_id,
+        )
+        .into_response(),
+        Ok(RestoreImageOutcome::ObjectDeletionInProgress) => AppError::from_core(
+            CoreError::Conflict(
+                "underlying storage object deletion is already in progress".to_string(),
+            ),
+            instance,
+            trace_id,
+        )
+        .into_response(),
+        Err(err) => AppError::from_core(err, instance, trace_id).into_response(),
+    }
+}
+
+/// `POST /api/v1/images/batch-restore` — restores up to 100 soft-deleted images owned by the caller.
+/// Missing, foreign, non-deleted, unavailable, or in-progress IDs are placed in `skipped_ids`.
+pub async fn batch_restore_images(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    ext: axum::http::Extensions,
+    Json(req): Json<BatchImageIdsRequest>,
+) -> Response {
+    let trace_id = trace_id_from_ext(&ext);
+    let instance = "/api/v1/images/batch-restore";
+    let client_ip = ext
+        .get::<ClientIp>()
+        .map(|c| c.0.to_string())
+        .unwrap_or_else(|| "unknown".to_string());
+
+    let auth = match require_auth_mut(&state, &headers, Permission::Delete, instance, &trace_id).await {
+        Ok(a) => a,
+        Err(err) => return err.into_response(),
+    };
+    let ids = match dedup_and_validate_batch_ids(&req.image_ids, "image_ids") {
+        Ok(v) => v,
+        Err(err) => return AppError::from_core(err, instance, trace_id).into_response(),
+    };
+
+    let now_ms = now_utc_ms();
+    let mut succeeded_ids = Vec::with_capacity(ids.len());
+    let mut skipped_ids = Vec::new();
+
+    for short_id in &ids {
+        let existing = match state.repos.images.find_by_short_id(short_id.as_str()).await {
+            Ok(Some(it)) => it,
+            Ok(None) => {
+                skipped_ids.push(short_id.clone());
+                continue;
+            }
+            Err(err) => return AppError::from_core(err, instance, trace_id).into_response(),
+        };
+        if !auth.is_admin() && existing.owner_id != Some(auth.user.id) {
+            skipped_ids.push(short_id.clone());
+            continue;
+        }
+        match state
+            .repos
+            .images
+            .restore_image(existing.id, auth.owner_scope(), now_ms)
+            .await
+        {
+            Ok(RestoreImageOutcome::Restored { .. }) => {
+                state.caches.invalidate_public_meta(short_id.as_str()).await;
+                succeeded_ids.push(short_id.clone());
+            }
+            Ok(
+                RestoreImageOutcome::NotFoundOrInvalidState
+                | RestoreImageOutcome::ObjectUnavailable
+                | RestoreImageOutcome::ObjectDeletionInProgress,
+            ) => {
+                skipped_ids.push(short_id.clone());
+            }
+            Err(err) => return AppError::from_core(err, instance, trace_id).into_response(),
+        }
+    }
+
+    let res = BatchOperationResponse {
+        requested: ids.len(),
+        succeeded: succeeded_ids.len(),
+        skipped: skipped_ids.len(),
+        succeeded_ids,
+        skipped_ids,
+    };
+    state
+        .record_audit(
+            Some(auth.user.id),
+            "image.batch_restore",
+            Some("image"),
+            None,
+            Some(&client_ip),
+            serde_json::json!({
+                "requested": res.requested,
+                "succeeded": res.succeeded,
+                "skipped": res.skipped,
+                "succeeded_ids": res.succeeded_ids,
+            }),
+        )
+        .await;
+    Json(ApiResponse::ok("restored", res)).into_response()
 }
 
 /// Deduplicates batch target IDs preserving order and enforces `1..=MAX_BATCH_IDS`.
@@ -702,7 +910,12 @@ pub async fn batch_delete_images(
         match state
             .repos
             .images
-            .soft_delete_and_release_object(item.image.id, auth.owner_scope(), now_ms)
+            .soft_delete_with_grace(
+                item.image.id,
+                auth.owner_scope(),
+                now_ms,
+                delete_grace_ms(&state),
+            )
             .await
         {
             Ok(DeleteImageOutcome::Deleted {
@@ -895,7 +1108,7 @@ async fn execute_delete_by_token(
     match state
         .repos
         .images
-        .soft_delete_and_release_object(img.id, None, now_utc_ms())
+        .soft_delete_with_grace(img.id, None, now_utc_ms(), delete_grace_ms(&state))
         .await?
     {
         DeleteImageOutcome::Deleted {

@@ -75,6 +75,14 @@ pub fn build_api_router() -> Router<AppState> {
             post(images::batch_delete_images),
         )
         .route(
+            "/api/v1/images/batch-restore",
+            post(images::batch_restore_images),
+        )
+        .route(
+            "/api/v1/images/{short_id}/restore",
+            post(images::restore_image),
+        )
+        .route(
             "/api/v1/images/{short_id}",
             get(images::get_image)
                 .patch(images::update_image)

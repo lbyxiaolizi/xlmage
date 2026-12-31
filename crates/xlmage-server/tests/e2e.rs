@@ -113,6 +113,7 @@ impl TestServer {
                 enabled: false, // tests drive worker handlers deterministically
                 concurrency: 1,
                 ttl_sweep_interval_secs: 60,
+                delete_grace_period_secs: 0,
             },
             ..AppConfig::default()
         };

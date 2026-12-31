@@ -117,6 +117,7 @@ async fn setup_state_with_object(name: &str) -> (TempWorkspace, AppState, Storag
             enabled: false,
             concurrency: 1,
             ttl_sweep_interval_secs: 60,
+            delete_grace_period_secs: 0,
         },
         ..AppConfig::default()
     };

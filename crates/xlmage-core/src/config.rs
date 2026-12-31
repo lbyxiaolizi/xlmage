@@ -150,6 +150,11 @@ pub struct WorkerConfig {
     pub enabled: bool,
     pub concurrency: usize,
     pub ttl_sweep_interval_secs: u64,
+    pub delete_grace_period_secs: u64,
+}
+
+const fn default_delete_grace_period_secs() -> u64 {
+    3600
 }
 
 impl Default for WorkerConfig {
@@ -158,6 +163,7 @@ impl Default for WorkerConfig {
             enabled: true,
             concurrency: 2,
             ttl_sweep_interval_secs: 60,
+            delete_grace_period_secs: default_delete_grace_period_secs(),
         }
     }
 }
@@ -316,6 +322,9 @@ impl AppConfig {
             }
             "WORKER__TTL_SWEEP_INTERVAL_SECS" => {
                 self.worker.ttl_sweep_interval_secs = parse_env_u64(&normalized, value)?;
+            }
+            "WORKER__DELETE_GRACE_PERIOD_SECS" => {
+                self.worker.delete_grace_period_secs = parse_env_u64(&normalized, value)?;
             }
             "COMPAT__SMMS_ENABLED" => {
                 self.compat.smms_enabled = parse_env_bool(&normalized, value)?;

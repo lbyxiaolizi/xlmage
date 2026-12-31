@@ -183,6 +183,7 @@ fn test_config(ws: &TempWorkspace, bind: &str, telemetry: TelemetryConfig) -> Ap
             enabled: false,
             concurrency: 1,
             ttl_sweep_interval_secs: 60,
+            delete_grace_period_secs: 0,
         },
         telemetry,
         ..AppConfig::default()

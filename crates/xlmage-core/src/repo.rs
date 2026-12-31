@@ -17,9 +17,9 @@ use crate::model::{
     GroupStrategy, ImageFilter, ImageRecord, ImageVariant, ImageWithObject, Job, JobFailureOutcome,
     NewAlbum, NewApiToken, NewAuditLog, NewImageRecord, NewImageVariant, NewJob, NewRoleGroup,
     NewSession, NewShareLink, NewStorageObject, NewStorageStrategy, NewUser, OwnerScope, Page,
-    Pagination, RoleGroup, Session, Setting, ShareLink, StorageObject, StorageStatsOverview,
-    StorageStrategy, UpdateAlbum, UpdateImageRecord, UpdateRoleGroup, UpdateStorageStrategy,
-    UpdateUser, User,
+    Pagination, RestoreImageOutcome, RoleGroup, Session, Setting, ShareLink, StorageObject,
+    StorageStatsOverview, StorageStrategy, UpdateAlbum, UpdateImageRecord, UpdateRoleGroup,
+    UpdateStorageStrategy, UpdateUser, User,
 };
 
 /// Default base retry delay for failed jobs (`5s * 2^attempts`, capped at `1h`).
@@ -295,13 +295,33 @@ pub trait ImageRepo: Send + Sync {
     ) -> Result<Option<ImageRecord>, CoreError>;
     /// Atomically transitions `active`/`quarantined`/`expired` -> `deleted`, revokes active image
     /// share links, decrements `storage_objects.ref_count`, and when reaching zero marks the object
-    /// `deleting` and enqueues a `delete_object` job.
+    /// `deleting` and enqueues a `delete_object` job immediately (`delete_grace_ms = 0`).
     async fn soft_delete_and_release_object(
         &self,
         image_id: i64,
         owner_scope: OwnerScope,
         now_ms: TimestampMs,
+    ) -> Result<DeleteImageOutcome, CoreError> {
+        self.soft_delete_with_grace(image_id, owner_scope, now_ms, 0)
+            .await
+    }
+    /// Same as [`Self::soft_delete_and_release_object`], scheduling any `delete_object` job at
+    /// `now_ms + delete_grace_ms.max(0)` so callers can restore images during the grace period.
+    async fn soft_delete_with_grace(
+        &self,
+        image_id: i64,
+        owner_scope: OwnerScope,
+        now_ms: TimestampMs,
+        delete_grace_ms: i64,
     ) -> Result<DeleteImageOutcome, CoreError>;
+    /// Atomically restores a `deleted` image to `active`, handling `delete_object` cancellation,
+    /// `running` deletion conflict checks, and per-tenant dedup collisions. Share links remain revoked.
+    async fn restore_image(
+        &self,
+        image_id: i64,
+        owner_scope: OwnerScope,
+        now_ms: TimestampMs,
+    ) -> Result<RestoreImageOutcome, CoreError>;
     /// Transitions active images whose `expires_at <= now_ms` into `expired` and returns their IDs.
     async fn sweep_expired_images(
         &self,

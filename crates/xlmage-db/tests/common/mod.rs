@@ -11,7 +11,8 @@ use xlmage_core::model::{
     AuditLogFilter, DecrementRefOutcome, DeleteImageOutcome, ImageFilter, JobFailureOutcome,
     JobPayload, NewAlbum, NewApiToken, NewAuditLog, NewImageRecord, NewImageVariant, NewJob,
     NewRoleGroup, NewSession, NewShareLink, NewStorageObject, NewStorageStrategy, NewUser,
-    Pagination, UpdateAlbum, UpdateImageRecord, UpdateRoleGroup, UpdateStorageStrategy, UpdateUser,
+    Pagination, RestoreImageOutcome, UpdateAlbum, UpdateImageRecord, UpdateRoleGroup,
+    UpdateStorageStrategy, UpdateUser,
 };
 use xlmage_core::repo::Database;
 use xlmage_shared::{
@@ -1514,5 +1515,252 @@ pub async fn run_full_contract_suite(db: Arc<dyn Database>) {
             .by_mime
             .iter()
             .any(|m| m.mime == "image/webp" && m.physical_bytes >= 800)
+    );
+
+    // 9. Delete grace period & atomic trash restore (cancel job, collision repoint, running conflict, unavailable)
+    let trash_now = base_now + 900_000;
+    let shared_blake3 = make_hex(0xc1);
+    let (tr_obj1, tr_img1, _) = db
+        .images()
+        .create_with_new_object(
+            NewStorageObject {
+                owner_id: Some(stats_user_a.id),
+                strategy_id: stats_strat.id,
+                object_key: "trash/one.png".to_string(),
+                blake3: shared_blake3.clone(),
+                sha256: make_hex(0xc2),
+                size_bytes: 777,
+                mime: "image/png".to_string(),
+                width: Some(8),
+                height: Some(8),
+                is_animated: false,
+                now_ms: trash_now,
+            },
+            make_image_input(
+                0,
+                Some(stats_user_a.id),
+                "trash1.png",
+                ImageVisibility::Public,
+                None,
+                trash_now,
+            ),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    let tr_share = db
+        .share_links()
+        .create(NewShareLink {
+            code: make_share_code("trs"),
+            target_type: ShareTargetType::Image,
+            target_id: tr_img1.id,
+            owner_id: stats_user_a.id,
+            password_hash: None,
+            expires_at: None,
+            now_ms: trash_now,
+        })
+        .await
+        .unwrap();
+
+    let tr_del1 = db
+        .images()
+        .soft_delete_with_grace(tr_img1.id, Some(stats_user_a.id), trash_now, 3_600_000)
+        .await
+        .unwrap();
+    let tr_job1_id = match tr_del1 {
+        DeleteImageOutcome::Deleted {
+            object_marked_deleting,
+            delete_job_id,
+            ..
+        } => {
+            assert!(object_marked_deleting);
+            delete_job_id.expect("delete job scheduled")
+        }
+        other => panic!("unexpected delete outcome: {other:?}"),
+    };
+    let tr_job1 = db.jobs().find_by_id(tr_job1_id).await.unwrap().unwrap();
+    assert_eq!(tr_job1.run_after, trash_now + 3_600_000);
+    assert!(
+        db.share_links()
+            .find_by_id(tr_share.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .revoked_at
+            .is_some()
+    );
+
+    // IDOR restore rejected
+    assert_eq!(
+        db.images()
+            .restore_image(tr_img1.id, Some(stats_user_b.id), trash_now + 10)
+            .await
+            .unwrap(),
+        RestoreImageOutcome::NotFoundOrInvalidState
+    );
+
+    // Valid restore reactivates obj1, cancels queued delete_object job, keeps share revoked
+    assert_eq!(
+        db.images()
+            .restore_image(tr_img1.id, Some(stats_user_a.id), trash_now + 20)
+            .await
+            .unwrap(),
+        RestoreImageOutcome::Restored {
+            image_id: tr_img1.id,
+            object_id: tr_obj1.id,
+            object_reactivated: true,
+            job_cancelled: true,
+        }
+    );
+    let tr_job1_after = db.jobs().find_by_id(tr_job1_id).await.unwrap().unwrap();
+    assert_eq!(tr_job1_after.state, JobState::Done);
+    assert_eq!(
+        tr_job1_after.last_error.as_deref(),
+        Some("cancelled: image restored")
+    );
+    let tr_obj1_after = db.storage_objects().find_by_id(tr_obj1.id).await.unwrap().unwrap();
+    assert_eq!(tr_obj1_after.state, StorageObjectState::Active);
+    assert_eq!(tr_obj1_after.ref_count, 1);
+    assert!(
+        db.share_links()
+            .find_by_id(tr_share.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .revoked_at
+            .is_some(),
+        "revoked share links must stay revoked on restore"
+    );
+
+    // Delete again and re-upload identical bytes -> collision guard repoints to obj2, leaves obj1 deleting
+    let tr_del2 = db
+        .images()
+        .soft_delete_with_grace(tr_img1.id, Some(stats_user_a.id), trash_now + 30, 3_600_000)
+        .await
+        .unwrap();
+    let tr_job2_id = match tr_del2 {
+        DeleteImageOutcome::Deleted { delete_job_id, .. } => delete_job_id.unwrap(),
+        other => panic!("unexpected delete outcome: {other:?}"),
+    };
+    let (tr_obj2, _tr_img2, _) = db
+        .images()
+        .create_with_new_object(
+            NewStorageObject {
+                owner_id: Some(stats_user_a.id),
+                strategy_id: stats_strat.id,
+                object_key: "trash/two.png".to_string(),
+                blake3: shared_blake3,
+                sha256: make_hex(0xc2),
+                size_bytes: 777,
+                mime: "image/png".to_string(),
+                width: Some(8),
+                height: Some(8),
+                is_animated: false,
+                now_ms: trash_now + 40,
+            },
+            make_image_input(
+                0,
+                Some(stats_user_a.id),
+                "reupload.png",
+                ImageVisibility::Public,
+                None,
+                trash_now + 40,
+            ),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        db.images()
+            .restore_image(tr_img1.id, Some(stats_user_a.id), trash_now + 50)
+            .await
+            .unwrap(),
+        RestoreImageOutcome::Restored {
+            image_id: tr_img1.id,
+            object_id: tr_obj2.id,
+            object_reactivated: false,
+            job_cancelled: false,
+        }
+    );
+    assert_eq!(
+        db.storage_objects().find_by_id(tr_obj1.id).await.unwrap().unwrap().state,
+        StorageObjectState::Deleting
+    );
+    assert_eq!(
+        db.jobs().find_by_id(tr_job2_id).await.unwrap().unwrap().state,
+        JobState::Queued,
+        "obj1 delete job must remain queued when restore repointed to obj2"
+    );
+    assert_eq!(
+        db.storage_objects().find_by_id(tr_obj2.id).await.unwrap().unwrap().ref_count,
+        2
+    );
+
+    // Running delete_object job blocks restore with ObjectDeletionInProgress
+    let (tr_obj3, tr_img3, _) = db
+        .images()
+        .create_with_new_object(
+            NewStorageObject {
+                owner_id: Some(stats_user_a.id),
+                strategy_id: stats_strat.id,
+                object_key: "trash/three.png".to_string(),
+                blake3: make_hex(0xc3),
+                sha256: make_hex(0xc4),
+                size_bytes: 555,
+                mime: "image/png".to_string(),
+                width: Some(8),
+                height: Some(8),
+                is_animated: false,
+                now_ms: trash_now + 60,
+            },
+            make_image_input(
+                0,
+                Some(stats_user_a.id),
+                "running.png",
+                ImageVisibility::Public,
+                None,
+                trash_now + 60,
+            ),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    let tr_del3 = db
+        .images()
+        .soft_delete_with_grace(tr_img3.id, Some(stats_user_a.id), trash_now + 65, 0)
+        .await
+        .unwrap();
+    let tr_job3_id = match tr_del3 {
+        DeleteImageOutcome::Deleted { delete_job_id, .. } => delete_job_id.unwrap(),
+        other => panic!("unexpected delete outcome: {other:?}"),
+    };
+    let claimed = db
+        .jobs()
+        .claim_next_jobs("trash-w", 10, 60_000, trash_now + 70)
+        .await
+        .unwrap();
+    assert!(claimed.iter().any(|j| j.id == tr_job3_id));
+    assert_eq!(
+        db.images()
+            .restore_image(tr_img3.id, Some(stats_user_a.id), trash_now + 75)
+            .await
+            .unwrap(),
+        RestoreImageOutcome::ObjectDeletionInProgress
+    );
+
+    // Physically deleted object returns ObjectUnavailable
+    db.storage_objects()
+        .mark_deleted(tr_obj3.id, trash_now + 80)
+        .await
+        .unwrap();
+    assert_eq!(
+        db.images()
+            .restore_image(tr_img3.id, Some(stats_user_a.id), trash_now + 85)
+            .await
+            .unwrap(),
+        RestoreImageOutcome::ObjectUnavailable
     );
 }
