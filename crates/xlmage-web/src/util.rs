@@ -40,6 +40,22 @@ pub fn format_bytes(bytes: u64) -> String {
     }
 }
 
+/// Computes a safe `[0.0, 100.0]` percentage width for Swiss horizontal rule bars.
+pub fn bar_width_pct(value: u64, max: u64) -> f64 {
+    if max == 0 || value == 0 {
+        return 0.0;
+    }
+    ((value as f64 / max as f64) * 100.0).clamp(0.0, 100.0)
+}
+
+/// Formats a percentage in `[0.0, 100.0]` with one decimal place, clamping non-finite inputs to `0.0%`.
+pub fn format_pct(pct: f64) -> String {
+    if !pct.is_finite() {
+        return "0.0%".to_string();
+    }
+    format!("{:.1}%", pct.clamp(0.0, 100.0))
+}
+
 pub fn short_time(rfc3339: &str) -> String {
     if rfc3339.len() >= 19
         && rfc3339.is_char_boundary(10)
@@ -284,5 +300,24 @@ mod tests {
             format_batch_image_links(&items, &selected, true),
             "![a1.png](https://example.com/r/a9K2xP7mQ4nR)\n![c.png](https://example.com/r/c7M4zR5pS6qT)"
         );
+    }
+
+    #[test]
+    fn bar_width_pct_handles_zero_and_bounds() {
+        assert_eq!(bar_width_pct(0, 0), 0.0);
+        assert_eq!(bar_width_pct(10, 0), 0.0);
+        assert_eq!(bar_width_pct(0, 100), 0.0);
+        assert!((bar_width_pct(25, 100) - 25.0).abs() < 1e-9);
+        assert_eq!(bar_width_pct(200, 100), 100.0);
+    }
+
+    #[test]
+    fn format_pct_sanitizes_and_clamps() {
+        assert_eq!(format_pct(f64::NAN), "0.0%");
+        assert_eq!(format_pct(f64::INFINITY), "0.0%");
+        assert_eq!(format_pct(-5.2), "0.0%");
+        assert_eq!(format_pct(0.0), "0.0%");
+        assert_eq!(format_pct(37.46), "37.5%");
+        assert_eq!(format_pct(140.0), "100.0%");
     }
 }

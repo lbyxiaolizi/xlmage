@@ -10,7 +10,8 @@ use xlmage_shared::{
     ImageSummaryDto, ImageVisibility, JobDto, JobState, JobType, LoginRequest, PageResponse,
     ProblemDetails, PublicImageDto, PublicSettingsDto, RegisterRequest, RoleGroupDto,
     SetupInitializeRequest, SetupInitializeResponse, SetupStatusResponse, ShareLinkDto,
-    StorageDriverConfig, StorageStrategyDto, StrategyTestResult, SystemSettings,
+    StorageDriverConfig, StorageStatsOverviewDto, StorageStrategyDto, StrategyTestResult,
+    SystemSettings,
     UpdateAlbumRequest, UpdateImageRequest, UpdateRoleGroupRequest, UpdateStorageStrategyRequest,
     UpdateUserRequest, UserDto, UserRole,
 };
@@ -185,6 +186,14 @@ pub async fn auth_me() -> Result<AuthMeResponse, ApiError> {
 
 pub async fn public_settings() -> Result<PublicSettingsDto, ApiError> {
     get("/api/v1/settings/public").await
+}
+
+pub async fn stats_overview(scope: Option<&str>) -> Result<StorageStatsOverviewDto, ApiError> {
+    let url = match scope.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(s) => format!("/api/v1/stats/overview?scope={}", encode_uri_component(s)),
+        None => "/api/v1/stats/overview".to_string(),
+    };
+    get(&url).await
 }
 
 // ---------------------------------------------------------------------------

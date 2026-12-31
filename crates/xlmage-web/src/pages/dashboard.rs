@@ -1,14 +1,31 @@
-//! `/admin/` overview dashboard summarizing live workspace counts & quick actions.
+//! `/admin/` overview dashboard summarizing live workspace counts, storage & dedup analytics, and quick actions.
 
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 use leptos_router::components::A;
+use xlmage_shared::{MimeStatsDto, StorageStatsOverviewDto, StrategyStatsDto};
 
 use crate::api::{self, ImageListParams};
 use crate::i18n::{pick, t, use_i18n};
 use crate::routes;
 use crate::state::{AuthState, use_app_state};
-use crate::util::format_bytes;
+use crate::util::{bar_width_pct, format_bytes, format_pct, mime_short_label};
+
+const MAX_STRATEGY_ROWS: usize = 8;
+const MAX_MIME_ROWS: usize = 8;
+
+fn top_strategies(mut rows: Vec<StrategyStatsDto>) -> (Vec<StrategyStatsDto>, u64) {
+    rows.sort_by(|a, b| b.logical_bytes.cmp(&a.logical_bytes).then_with(|| b.image_count.cmp(&a.image_count)));
+    let max_bytes = rows.first().map(|r| r.logical_bytes).unwrap_or(0);
+    rows.truncate(MAX_STRATEGY_ROWS);
+    (rows, max_bytes)
+}
+
+fn top_mimes(mut rows: Vec<MimeStatsDto>) -> Vec<MimeStatsDto> {
+    rows.sort_by(|a, b| b.logical_bytes.cmp(&a.logical_bytes).then_with(|| b.image_count.cmp(&a.image_count)));
+    rows.truncate(MAX_MIME_ROWS);
+    rows
+}
 
 #[component]
 pub fn DashboardPage() -> impl IntoView {
@@ -19,6 +36,12 @@ pub fn DashboardPage() -> impl IntoView {
     let album_total = RwSignal::new(Option::<u64>::None);
     let share_total = RwSignal::new(Option::<u64>::None);
     let token_total = RwSignal::new(Option::<usize>::None);
+
+    let stats_scope = RwSignal::new("global");
+    let stats = RwSignal::new(Option::<StorageStatsOverviewDto>::None);
+    let stats_loading = RwSignal::new(false);
+    let stats_error = RwSignal::new(Option::<String>::None);
+    let stats_seq = RwSignal::new(0u32);
 
     Effect::new(move |_| {
         if !matches!(state.auth.get(), AuthState::Authenticated(_)) {
@@ -41,6 +64,39 @@ pub fn DashboardPage() -> impl IntoView {
         });
     });
 
+    Effect::new(move |_| {
+        if !matches!(state.auth.get(), AuthState::Authenticated(_)) {
+            return;
+        }
+        let requested_scope = if state.is_admin() {
+            Some(stats_scope.get())
+        } else {
+            Some("me")
+        };
+        let next_seq = stats_seq.get_untracked().wrapping_add(1);
+        stats_seq.set(next_seq);
+        stats_loading.set(true);
+        stats_error.set(None);
+        spawn_local(async move {
+            let res = api::stats_overview(requested_scope).await;
+            if stats_seq.try_get_untracked() != Some(next_seq) {
+                return;
+            }
+            let _ = stats_loading.try_set(false);
+            match res {
+                Ok(data) => {
+                    let _ = stats.try_set(Some(data));
+                }
+                Err(err) => {
+                    if err.is_unauthorized() {
+                        state.clear_auth();
+                    }
+                    let _ = stats_error.try_set(Some(err.display_message()));
+                }
+            }
+        });
+    });
+
     let group_limits = move || match state.auth.get() {
         AuthState::Authenticated(me) => Some(me.group),
         _ => None,
@@ -55,7 +111,7 @@ pub fn DashboardPage() -> impl IntoView {
                     <span>{move || pick("工作台概览", "WORKSPACE")}</span>
                 </div>
                 <h1 class="page-title">{move || t!(i18n, nav_dashboard)}</h1>
-                <p class="page-subtitle">{move || pick("当前账号实时数据概览与快捷入口", "Live workspace summary and quick actions")}</p>
+                <p class="page-subtitle">{move || pick("当前账号实时数据概览、存储去重统计与快捷入口", "Live workspace summary, storage dedup analytics, and quick actions")}</p>
             </div>
             <div class="btn-group">
                 <A href=routes::ADMIN_UPLOAD attr:class="btn btn-primary">{move || t!(i18n, nav_upload)}</A>
@@ -82,10 +138,216 @@ pub fn DashboardPage() -> impl IntoView {
             </div>
         </div>
 
+        <div class="stats-header-row">
+            <div class="section-label" style="margin-bottom: 0;">
+                <span class="section-num">"02"</span>
+                <span class="section-dash" />
+                <span>{move || pick("存储与去重分析", "STORAGE & DEDUPLICATION")}</span>
+            </div>
+            <Show when=move || state.is_admin()>
+                <div class="scope-toggle" role="group" aria-label=move || pick("统计范围", "Analytics scope")>
+                    <button
+                        type="button"
+                        class=move || if stats_scope.get() == "global" { "scope-btn active" } else { "scope-btn" }
+                        aria-pressed=move || if stats_scope.get() == "global" { "true" } else { "false" }
+                        on:click=move |_| stats_scope.set("global")
+                    >
+                        {move || pick("全部", "All")}
+                    </button>
+                    <button
+                        type="button"
+                        class=move || if stats_scope.get() == "me" { "scope-btn active" } else { "scope-btn" }
+                        aria-pressed=move || if stats_scope.get() == "me" { "true" } else { "false" }
+                        on:click=move |_| stats_scope.set("me")
+                    >
+                        {move || pick("我的", "Mine")}
+                    </button>
+                </div>
+            </Show>
+        </div>
+
+        {move || stats_error.get().map(|msg| view! {
+            <div class="alert alert-error mb-3">{msg}</div>
+        })}
+
+        <div class="stats-grid stats-grid-analytics">
+            <div class="stat-card">
+                <div class="stat-label">{move || pick("逻辑容量", "LOGICAL BYTES")}</div>
+                <div class="stat-value stat-value-sm">
+                    {move || stats.get().map(|s| format_bytes(s.logical_bytes)).unwrap_or_else(|| "—".into())}
+                </div>
+                <div class="stat-sub mono">
+                    {move || stats.get().map(|s| {
+                        let unit = pick("张有效图片", "active images");
+                        format!("{} {unit}", s.active_images)
+                    }).unwrap_or_default()}
+                </div>
+            </div>
+            <div class="stat-card">
+                <div class="stat-label">{move || pick("物理占用", "PHYSICAL BYTES")}</div>
+                <div class="stat-value stat-value-sm">
+                    {move || stats.get().map(|s| format_bytes(s.physical_bytes)).unwrap_or_else(|| "—".into())}
+                </div>
+                <div class="stat-sub mono">
+                    {move || stats.get().map(|s| {
+                        let unit = pick("个唯一对象", "unique objects");
+                        format!("{} {unit}", s.unique_objects)
+                    }).unwrap_or_default()}
+                </div>
+            </div>
+            <div class="stat-card stat-card-primary">
+                <div class="stat-label">{move || pick("去重节省", "DEDUP SAVINGS")}</div>
+                <div class="stat-value stat-value-sm">
+                    {move || stats.get().map(|s| format_bytes(s.dedup_savings_bytes)).unwrap_or_else(|| "—".into())}
+                </div>
+                <div class="stat-sub mono">
+                    {move || stats.get().map(|s| {
+                        let lbl = pick("去重率", "Ratio");
+                        format!("{lbl} {}", format_pct(s.dedup_ratio_pct))
+                    }).unwrap_or_default()}
+                </div>
+            </div>
+            <div class="stat-card">
+                <div class="stat-label">{move || pick("回收站 / 已删除", "TRASH / DELETED")}</div>
+                <div class="stat-value stat-value-sm">
+                    {move || stats.get().map(|s| s.deleted_images.to_string()).unwrap_or_else(|| "—".into())}
+                </div>
+                <div class="stat-sub mono">
+                    {move || stats.get().map(|s| {
+                        let lbl = pick("已过期", "expired");
+                        format!("{} {lbl}", s.expired_images)
+                    }).unwrap_or_default()}
+                </div>
+            </div>
+        </div>
+
+        <div class="grid-2 mb-4">
+            <section class="card-compact">
+                <div class="section-label">
+                    <span class="section-num">"05"</span>
+                    <span class="section-dash" />
+                    <span>{move || pick("存储策略与去重", "STRATEGY USAGE & DEDUP")}</span>
+                </div>
+                {move || {
+                    if stats_loading.get() && stats.get().is_none() {
+                        return view! { <div class="hint">{move || t!(i18n, loading)}</div> }.into_any();
+                    }
+                    let Some(s) = stats.get() else {
+                        return view! { <div class="hint">"—"</div> }.into_any();
+                    };
+                    let (rows, max_bytes) = top_strategies(s.by_strategy);
+                    if rows.is_empty() {
+                        return view! { <div class="empty-state">{move || t!(i18n, empty)}</div> }.into_any();
+                    }
+                    view! {
+                        <div class="chart-list">
+                            {rows.into_iter().map(|row| {
+                                let width = bar_width_pct(row.logical_bytes, max_bytes);
+                                let saved = row.logical_bytes.saturating_sub(row.physical_bytes);
+                                let ratio = bar_width_pct(saved, row.logical_bytes);
+                                let pct_str = format_pct(width);
+                                view! {
+                                    <div class="chart-row">
+                                        <div class="chart-row-head">
+                                            <div class="chart-row-label">
+                                                <span class="chart-row-name">{row.strategy_name}</span>
+                                                <span class="badge mono">{row.driver.as_str()}</span>
+                                            </div>
+                                            <div class="chart-row-meta mono">
+                                                <span>{format!("{} img · {} obj", row.image_count, row.unique_objects)}</span>
+                                                <span>{format!("{} / {}", format_bytes(row.physical_bytes), format_bytes(row.logical_bytes))}</span>
+                                            </div>
+                                        </div>
+                                        <div
+                                            class="swiss-progress swiss-progress--chart"
+                                            role="progressbar"
+                                            aria-valuemin="0"
+                                            aria-valuemax="100"
+                                            aria-valuenow=format!("{width:.0}")
+                                        >
+                                            <div
+                                                class="swiss-progress__bar"
+                                                style=format!("width: {width:.2}%")
+                                            ></div>
+                                        </div>
+                                        <div class="chart-row-foot mono">
+                                            <span>{pct_str}</span>
+                                            {(saved > 0).then(|| view! {
+                                                <span>{format!("-{} ({})", format_bytes(saved), format_pct(ratio))}</span>
+                                            })}
+                                        </div>
+                                    </div>
+                                }
+                            }).collect_view()}
+                        </div>
+                    }.into_any()
+                }}
+            </section>
+
+            <section class="card-compact">
+                <div class="section-label">
+                    <span class="section-num">"06"</span>
+                    <span class="section-dash" />
+                    <span>{move || pick("MIME 类型分布", "MIME BREAKDOWN")}</span>
+                </div>
+                {move || {
+                    if stats_loading.get() && stats.get().is_none() {
+                        return view! { <div class="hint">{move || t!(i18n, loading)}</div> }.into_any();
+                    }
+                    let Some(s) = stats.get() else {
+                        return view! { <div class="hint">"—"</div> }.into_any();
+                    };
+                    let total_logical = s.logical_bytes;
+                    let rows = top_mimes(s.by_mime);
+                    if rows.is_empty() {
+                        return view! { <div class="empty-state">{move || t!(i18n, empty)}</div> }.into_any();
+                    }
+                    view! {
+                        <div class="chart-list">
+                            {rows.into_iter().map(|row| {
+                                let width = bar_width_pct(row.logical_bytes, total_logical);
+                                let short_lbl = mime_short_label(&row.mime);
+                                view! {
+                                    <div class="chart-row">
+                                        <div class="chart-row-head">
+                                            <div class="chart-row-label">
+                                                <span class="badge mono">{short_lbl}</span>
+                                                <span class="chart-row-name mono">{row.mime}</span>
+                                            </div>
+                                            <div class="chart-row-meta mono">
+                                                <span>{format!("{} img", row.image_count)}</span>
+                                                <span>{format_bytes(row.logical_bytes)}</span>
+                                            </div>
+                                        </div>
+                                        <div
+                                            class="swiss-progress swiss-progress--chart swiss-progress--accent"
+                                            role="progressbar"
+                                            aria-valuemin="0"
+                                            aria-valuemax="100"
+                                            aria-valuenow=format!("{width:.0}")
+                                        >
+                                            <div
+                                                class="swiss-progress__bar"
+                                                style=format!("width: {width:.2}%")
+                                            ></div>
+                                        </div>
+                                        <div class="chart-row-foot mono">
+                                            <span>{format_pct(width)}</span>
+                                            <span>{format!("phys {}", format_bytes(row.physical_bytes))}</span>
+                                        </div>
+                                    </div>
+                                }
+                            }).collect_view()}
+                        </div>
+                    }.into_any()
+                }}
+            </section>
+        </div>
+
         <div class="grid-2">
             <div>
                 <div class="section-label">
-                    <span class="section-num">"02"</span>
+                    <span class="section-num">"03"</span>
                     <span class="section-dash" />
                     <span>{move || pick("快捷入口", "QUICK INDEX")}</span>
                 </div>
@@ -127,7 +389,7 @@ pub fn DashboardPage() -> impl IntoView {
 
             <div>
                 <div class="section-label">
-                    <span class="section-num">"03"</span>
+                    <span class="section-num">"04"</span>
                     <span class="section-dash" />
                     <span>{move || pick("当前角色组策略", "ACTIVE ROLE GROUP POLICY")}</span>
                 </div>
@@ -162,7 +424,7 @@ pub fn DashboardPage() -> impl IntoView {
                 </div>
 
                 <div class="section-label">
-                    <span class="section-num">"04"</span>
+                    <span class="section-num">"07"</span>
                     <span class="section-dash" />
                     <span>{move || pick("客户端与能力状态", "CAPABILITIES")}</span>
                 </div>

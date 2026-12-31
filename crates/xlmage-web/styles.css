@@ -195,6 +195,14 @@ html.theme-switching *::after {
   background-color: var(--border-strong);
 }
 
+.swiss-progress--accent .swiss-progress__bar {
+  background-color: var(--accent);
+}
+
+.swiss-progress--chart {
+  height: 6px;
+}
+
 .swiss-spinner {
   display: inline-block;
   width: 14px;
@@ -956,6 +964,130 @@ th {
   letter-spacing: var(--tracking-heading-lg);
   font-variant-numeric: tabular-nums;
   color: var(--text);
+}
+
+.stat-value-sm {
+  font-size: clamp(22px, 2.4vw, 34px);
+  line-height: 1.1;
+  letter-spacing: -0.02em;
+  overflow-wrap: anywhere;
+}
+
+.stat-sub {
+  font-size: var(--text-label);
+  color: var(--text-muted);
+  letter-spacing: 0.04em;
+}
+
+.stat-card-primary .stat-sub {
+  color: var(--block-ink);
+}
+
+.stats-grid-analytics {
+  margin-bottom: var(--spacing-32);
+}
+
+.stats-header-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px;
+  margin-bottom: 12px;
+}
+
+.scope-toggle {
+  display: inline-flex;
+  border: 1px solid var(--border-strong);
+}
+
+.scope-btn {
+  appearance: none;
+  border: none;
+  border-right: 1px solid var(--border-strong);
+  background: var(--bg);
+  color: var(--text);
+  font-family: inherit;
+  font-size: var(--text-label);
+  font-weight: var(--font-weight-bold);
+  letter-spacing: var(--tracking-label);
+  text-transform: uppercase;
+  padding: 5px 12px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 150ms ease, color 150ms ease;
+}
+
+.scope-btn:last-child {
+  border-right: none;
+}
+
+.scope-btn:hover:not(.active) {
+  background: var(--bg-hover);
+}
+
+.scope-btn.active {
+  background: var(--text);
+  color: var(--bg);
+}
+
+.chart-list {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.chart-row {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-bottom: 12px;
+  border-bottom: 1px solid var(--border);
+}
+
+.chart-row:last-child {
+  border-bottom: none;
+  padding-bottom: 0;
+}
+
+.chart-row-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+}
+
+.chart-row-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.chart-row-name {
+  font-size: var(--text-btn);
+  font-weight: var(--font-weight-bold);
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+
+.chart-row-meta {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  font-size: var(--text-label);
+  color: var(--text-muted);
+}
+
+.chart-row-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: var(--text-label);
+  color: var(--text-subtle);
 }
 
 .grid-2 {
