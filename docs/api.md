@@ -360,7 +360,9 @@ curl -sS -X POST "https://img.example.com/api/v1/upload" \
 - 指标（全部采用严格受控的低基数标签）：
   - `xlmage_http_requests_total{method,status_class}`（Counter：`GET`/`HEAD`/`POST`/`PUT`/`PATCH`/`DELETE`/`OTHER` × `2xx`/`3xx`/`4xx`/`5xx`）
   - `xlmage_http_request_duration_seconds`（Histogram：`0.001`..`10` 与 `+Inf`）
+  - `xlmage_http_in_flight_requests`（Gauge：当前在途 HTTP 请求数）
   - `xlmage_rate_limit_rejections_total`（Counter：HTTP `429` 拒绝次数）
+  - `xlmage_load_shed_rejections_total`（Counter：HTTP `503` 全局并发过载拒绝次数）
   - `xlmage_cache_requests_total{cache,result}`（Counter：`public_meta`/`variant_meta`/`media_bytes` × `hit`/`miss`）
   - `xlmage_worker_jobs_total{job_type,result}`（Counter：`generate_variants`/`delete_object` × `succeeded`/`failed`）
   - `xlmage_build_info{version}`（Gauge：`1`）

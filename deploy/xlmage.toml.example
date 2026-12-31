@@ -18,6 +18,8 @@ trusted_proxies = ["127.0.0.1/32", "10.0.0.0/8"]
 # 前置 Nginx/Caddy 的 client_max_body_size / max_size 应略大于此值（推荐 60m / 60MB）。
 global_max_body_bytes = 52428800
 request_timeout_secs = 60
+# 全局并发在途请求上限（默认 1024；超过后非探针请求立即返回 503 + Retry-After，设为 0 关闭限流保护）。
+max_in_flight_requests = 1024
 
 [security]
 # 至少 32 字节 Base64 随机主密钥；建议通过 XLMAGE__SECURITY__MASTER_KEY 或

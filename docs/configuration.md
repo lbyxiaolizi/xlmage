@@ -28,6 +28,7 @@
 | `trusted_proxies` | `XLMAGE__SERVER__TRUSTED_PROXIES` | `string[]`（Env 为逗号分隔） | `["127.0.0.1/32", "10.0.0.0/8"]` | 合法 CIDR 列表；仅当 TCP 对端 IP 命中白名单时才信任代理转发头获取真实客户端 IP |
 | `global_max_body_bytes` | `XLMAGE__SERVER__GLOBAL_MAX_BODY_BYTES` | `u64` | `52428800`（50 MiB） | 必须 `> 0`；前置反代的请求体上限应略大于此值（推荐 `60m` / `60MB`） |
 | `request_timeout_secs` | `XLMAGE__SERVER__REQUEST_TIMEOUT_SECS` | `u64` | `60` | 必须 `> 0` |
+| `max_in_flight_requests` | `XLMAGE__SERVER__MAX_IN_FLIGHT_REQUESTS` | `usize` | `1024` | 全局在途 HTTP 请求上限；饱和时非探针请求快速返回 `503` + `Retry-After: 1`（`/healthz`、`/readyz` 始终豁免）；设 `0` 表示不限制 |
 
 ### `[security]`
 
@@ -78,7 +79,7 @@
 | :--- | :--- | :--- | :--- | :--- |
 | `log_level` | `XLMAGE__TELEMETRY__LOG_LEVEL` | `string` | `"info"` | `tracing-subscriber` 过滤表达式；若进程设置了 `RUST_LOG`，优先级更高 |
 | `log_format` | `XLMAGE__TELEMETRY__LOG_FORMAT` | `"json"` \| `"pretty"` | `"json"` | 输出至 `stderr` |
-| `metrics_enabled` | `XLMAGE__TELEMETRY__METRICS_ENABLED` | `bool` | `false` | **已生效（默认关闭，无需额外 feature）**：开启后在独立监听器暴露 Prometheus `0.0.4` `/metrics`；公网主路由始终返回 `404` |
+| `metrics_enabled` | `XLMAGE__TELEMETRY__METRICS_ENABLED` | `bool` | `false` | **已生效（默认关闭，无需额外 feature）**：开启后在独立监听器暴露 Prometheus `0.0.4` `/metrics`（含 `xlmage_http_in_flight_requests` 与 `xlmage_load_shed_rejections_total`）；公网主路由始终返回 `404` |
 | `metrics_bind` | `XLMAGE__TELEMETRY__METRICS_BIND` | `string` | `"127.0.0.1:9090"` | **已生效**：独立指标监听地址，默认仅绑回环接口，严禁与公网主路由混用 |
 
 ### `[compat]`（可选生态兼容层，默认全关）
