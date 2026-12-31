@@ -359,3 +359,181 @@ fn escape_label_value(raw: &str) -> String {
     }
     out
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::Body;
+    use axum::http::Request;
+    use tower::ServiceExt;
+
+    #[test]
+    fn registry_renders_all_families_and_low_cardinality_labels() {
+        let reg = MetricsRegistry::with_version("1.2.3-test\"quoted\\line\nbreak");
+        reg.record_http_request(&Method::GET, StatusCode::OK, Duration::from_micros(500));
+        reg.record_http_request(
+            &Method::POST,
+            StatusCode::CREATED,
+            Duration::from_millis(12),
+        );
+        reg.record_http_request(
+            &Method::DELETE,
+            StatusCode::NOT_FOUND,
+            Duration::from_millis(150),
+        );
+        reg.record_http_request(
+            &Method::from_bytes(b"PROPFIND").expect("custom method"),
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Duration::from_secs(12),
+        );
+        reg.record_http_request(
+            &Method::GET,
+            StatusCode::TOO_MANY_REQUESTS,
+            Duration::from_millis(2),
+        );
+        reg.record_rate_limit_rejection();
+        reg.record_cache_lookup(CacheMetric::PublicMeta, true);
+        reg.record_cache_lookup(CacheMetric::PublicMeta, false);
+        reg.record_cache_lookup(CacheMetric::VariantMeta, true);
+        reg.record_cache_lookup(CacheMetric::MediaBytes, false);
+        reg.record_cache_lookup(CacheMetric::MediaBytes, false);
+        reg.record_worker_job(JobType::GenerateVariants, true);
+        reg.record_worker_job(JobType::GenerateVariants, false);
+        reg.record_worker_job(JobType::DeleteObject, true);
+
+        let text = reg.render_prometheus();
+        assert!(text.ends_with('\n'));
+        assert!(text.contains("# HELP xlmage_http_requests_total "));
+        assert!(text.contains("# TYPE xlmage_http_requests_total counter\n"));
+        assert!(text.contains("# TYPE xlmage_http_request_duration_seconds histogram\n"));
+        assert!(text.contains("# TYPE xlmage_rate_limit_rejections_total counter\n"));
+        assert!(text.contains("# TYPE xlmage_cache_requests_total counter\n"));
+        assert!(text.contains("# TYPE xlmage_worker_jobs_total counter\n"));
+        assert!(text.contains("# TYPE xlmage_build_info gauge\n"));
+
+        assert!(text.contains("xlmage_http_requests_total{method=\"GET\",status_class=\"2xx\"} 1\n"));
+        assert!(text.contains("xlmage_http_requests_total{method=\"GET\",status_class=\"4xx\"} 1\n"));
+        assert!(text.contains("xlmage_http_requests_total{method=\"POST\",status_class=\"2xx\"} 1\n"));
+        assert!(text.contains("xlmage_http_requests_total{method=\"DELETE\",status_class=\"4xx\"} 1\n"));
+        assert!(text.contains("xlmage_http_requests_total{method=\"OTHER\",status_class=\"5xx\"} 1\n"));
+        assert!(!text.contains("PROPFIND"));
+
+        // 500us <= 0.001, 2ms <= 0.005, 12ms <= 0.025, 150ms <= 0.25, 12s -> +Inf
+        assert!(text.contains("xlmage_http_request_duration_seconds_bucket{le=\"0.001\"} 1\n"));
+        assert!(text.contains("xlmage_http_request_duration_seconds_bucket{le=\"0.005\"} 2\n"));
+        assert!(text.contains("xlmage_http_request_duration_seconds_bucket{le=\"0.025\"} 3\n"));
+        assert!(text.contains("xlmage_http_request_duration_seconds_bucket{le=\"0.25\"} 4\n"));
+        assert!(text.contains("xlmage_http_request_duration_seconds_bucket{le=\"10\"} 4\n"));
+        assert!(text.contains("xlmage_http_request_duration_seconds_bucket{le=\"+Inf\"} 5\n"));
+        assert!(text.contains("xlmage_http_request_duration_seconds_sum 12.1645\n"));
+        assert!(text.contains("xlmage_http_request_duration_seconds_count 5\n"));
+
+        assert!(text.contains("xlmage_rate_limit_rejections_total 1\n"));
+        assert!(text.contains("xlmage_cache_requests_total{cache=\"public_meta\",result=\"hit\"} 1\n"));
+        assert!(text.contains("xlmage_cache_requests_total{cache=\"public_meta\",result=\"miss\"} 1\n"));
+        assert!(text.contains("xlmage_cache_requests_total{cache=\"variant_meta\",result=\"hit\"} 1\n"));
+        assert!(text.contains("xlmage_cache_requests_total{cache=\"variant_meta\",result=\"miss\"} 0\n"));
+        assert!(text.contains("xlmage_cache_requests_total{cache=\"media_bytes\",result=\"hit\"} 0\n"));
+        assert!(text.contains("xlmage_cache_requests_total{cache=\"media_bytes\",result=\"miss\"} 2\n"));
+        assert!(text.contains("xlmage_worker_jobs_total{job_type=\"generate_variants\",result=\"succeeded\"} 1\n"));
+        assert!(text.contains("xlmage_worker_jobs_total{job_type=\"generate_variants\",result=\"failed\"} 1\n"));
+        assert!(text.contains("xlmage_worker_jobs_total{job_type=\"delete_object\",result=\"succeeded\"} 1\n"));
+        assert!(text.contains("xlmage_worker_jobs_total{job_type=\"delete_object\",result=\"failed\"} 0\n"));
+        assert!(text.contains(
+            "xlmage_build_info{version=\"1.2.3-test\\\"quoted\\\\line\\nbreak\"} 1\n"
+        ));
+    }
+
+    #[test]
+    fn registry_reset_clears_counters_and_preserves_version() {
+        let reg = MetricsRegistry::with_version("9.9.9");
+        reg.record_http_request(&Method::GET, StatusCode::OK, Duration::from_secs(1));
+        reg.record_rate_limit_rejection();
+        reg.record_cache_lookup(CacheMetric::MediaBytes, true);
+        reg.record_worker_job(JobType::DeleteObject, false);
+
+        reg.reset();
+        let text = reg.render_prometheus();
+        assert!(text.contains("xlmage_http_requests_total{method=\"GET\",status_class=\"2xx\"} 0\n"));
+        assert!(text.contains("xlmage_http_request_duration_seconds_sum 0\n"));
+        assert!(text.contains("xlmage_http_request_duration_seconds_count 0\n"));
+        assert!(text.contains("xlmage_rate_limit_rejections_total 0\n"));
+        assert!(text.contains("xlmage_cache_requests_total{cache=\"media_bytes\",result=\"hit\"} 0\n"));
+        assert!(text.contains("xlmage_worker_jobs_total{job_type=\"delete_object\",result=\"failed\"} 0\n"));
+        assert!(text.contains("xlmage_build_info{version=\"9.9.9\"} 1\n"));
+    }
+
+    #[test]
+    fn format_nanos_avoids_scientific_notation() {
+        assert_eq!(format_nanos_as_seconds(0), "0");
+        assert_eq!(format_nanos_as_seconds(1), "0.000000001");
+        assert_eq!(format_nanos_as_seconds(1_500_000), "0.0015");
+        assert_eq!(format_nanos_as_seconds(2_000_000_000), "2");
+        assert_eq!(format_nanos_as_seconds(12_164_500_000), "12.1645");
+    }
+
+    #[test]
+    fn informational_status_skips_status_class_but_records_duration() {
+        let reg = MetricsRegistry::new();
+        reg.record_http_request(
+            &Method::GET,
+            StatusCode::SWITCHING_PROTOCOLS,
+            Duration::from_millis(5),
+        );
+        let text = reg.render_prometheus();
+        assert!(text.contains("xlmage_http_requests_total{method=\"GET\",status_class=\"2xx\"} 0\n"));
+        assert!(text.contains("xlmage_http_request_duration_seconds_bucket{le=\"0.005\"} 1\n"));
+        assert!(text.contains("xlmage_http_request_duration_seconds_count 1\n"));
+    }
+
+    #[tokio::test]
+    async fn metrics_router_exposes_only_metrics_with_prometheus_headers() {
+        let reg = Arc::new(MetricsRegistry::with_version("0.1.0"));
+        let router = build_metrics_router(reg);
+
+        let ok = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/metrics")
+                    .body(Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(ok.status(), StatusCode::OK);
+        assert_eq!(
+            ok.headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some(PROMETHEUS_CONTENT_TYPE)
+        );
+        assert_eq!(
+            ok.headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("no-store")
+        );
+
+        let missing = router
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/health")
+                    .body(Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn spawn_metrics_server_rejects_invalid_bind_address() {
+        let reg = Arc::new(MetricsRegistry::new());
+        let shutdown = CancellationToken::new();
+        let err = spawn_metrics_server("invalid-addr", reg, shutdown)
+            .await
+            .expect_err("expected config error");
+        assert!(matches!(err, CoreError::Config(_)));
+    }
+}

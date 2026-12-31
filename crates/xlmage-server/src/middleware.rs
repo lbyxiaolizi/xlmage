@@ -5,7 +5,7 @@ use std::net::{IpAddr, SocketAddr};
 
 use axum::body::Body;
 use axum::extract::{ConnectInfo, Request, State};
-use axum::http::{HeaderValue, header};
+use axum::http::{HeaderValue, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::Response;
 use tracing::Instrument;
@@ -66,7 +66,14 @@ pub async fn request_context_middleware(
     let start = std::time::Instant::now();
     let mut resp = next.run(req).instrument(span.clone()).await;
     let status = resp.status();
-    let elapsed_ms = start.elapsed().as_millis() as u64;
+    let elapsed = start.elapsed();
+    let elapsed_ms = elapsed.as_millis() as u64;
+
+    let metrics = crate::metrics::global();
+    metrics.record_http_request(&method, status, elapsed);
+    if status == StatusCode::TOO_MANY_REQUESTS {
+        metrics.record_rate_limit_rejection();
+    }
 
     {
         let _enter = span.enter();

@@ -13,6 +13,7 @@ use xlmage_core::{ByteStream, CoreError, StorageBackend};
 use xlmage_shared::{VariantKey, is_svg_mime};
 
 use crate::error::AppError;
+use crate::metrics::{CacheMetric, global as metrics_global};
 use crate::state::MEDIA_RAM_CACHE_MAX_BYTES;
 use crate::urls::apply_media_response_headers;
 
@@ -74,24 +75,30 @@ async fn resolve_target(req: &MediaRequest<'_>) -> Result<ResolvedTarget, CoreEr
             .await;
 
         let resolved_variant = match cached_var {
-            Some(v) => Some(v),
-            None => match req
-                .state
-                .repos
-                .image_variants
-                .find_by_object_and_key(req.item.object.id, variant_key)
-                .await?
-            {
-                Some(v) => {
-                    req.state
-                        .caches
-                        .variant_meta
-                        .insert((req.item.object.id, variant_key), v.clone())
-                        .await;
-                    Some(v)
+            Some(v) => {
+                metrics_global().record_cache_lookup(CacheMetric::VariantMeta, true);
+                Some(v)
+            }
+            None => {
+                metrics_global().record_cache_lookup(CacheMetric::VariantMeta, false);
+                match req
+                    .state
+                    .repos
+                    .image_variants
+                    .find_by_object_and_key(req.item.object.id, variant_key)
+                    .await?
+                {
+                    Some(v) => {
+                        req.state
+                            .caches
+                            .variant_meta
+                            .insert((req.item.object.id, variant_key), v.clone())
+                            .await;
+                        Some(v)
+                    }
+                    None => None,
                 }
-                None => None,
-            },
+            }
         };
 
         match resolved_variant {

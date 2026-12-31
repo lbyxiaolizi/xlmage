@@ -5,6 +5,7 @@ use xlmage_core::{CoreError, ImageWithObject};
 use xlmage_shared::{ImageState, ImageVisibility, MediaVariant, ShortId};
 
 use crate::auth::resolve_optional_auth;
+use crate::metrics::{CacheMetric, global as metrics_global};
 use crate::state::AppState;
 use crate::urls::{authorize_image_read, load_image_with_object};
 
@@ -91,11 +92,13 @@ pub(crate) async fn resolve_gateway_access(
         });
 
     if let Some(item) = cached_public {
+        metrics_global().record_cache_lookup(CacheMetric::PublicMeta, true);
         return Ok(ResolvedMedia {
             item,
             access: AccessMode::Public,
         });
     }
+    metrics_global().record_cache_lookup(CacheMetric::PublicMeta, false);
 
     // Browsers may carry a stale session cookie when viewing a public image in <img>;
     // treat invalid auth on read-gateway as anonymous so public assets stay readable,

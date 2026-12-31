@@ -6,6 +6,7 @@ use bytes::Bytes;
 use moka::future::Cache;
 use xlmage_core::{CoreError, StorageBackend};
 
+use crate::metrics::{CacheMetric, global as metrics_global};
 use crate::state::{CacheBundle, MEDIA_RAM_CACHE_MAX_BYTES};
 
 #[derive(Debug)]
@@ -39,6 +40,11 @@ pub(crate) async fn load_or_populate_ram_cache(
     known_size: Option<u64>,
 ) -> Result<Option<Bytes>, CoreError> {
     let key = CacheBundle::media_bytes_key(strategy_id, object_key);
+    if let Some(bytes) = cache.get(&key).await {
+        metrics_global().record_cache_lookup(CacheMetric::MediaBytes, true);
+        return Ok(Some(bytes));
+    }
+    metrics_global().record_cache_lookup(CacheMetric::MediaBytes, false);
     let result = cache
         .try_get_with(key, async {
             let mut stream = backend

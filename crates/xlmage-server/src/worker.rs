@@ -205,11 +205,13 @@ pub async fn process_single_job_with_lease(
     let now_ms = now_utc_ms();
     match result {
         Ok(()) => {
+            crate::metrics::global().record_worker_job(job.job_type, true);
             if let Err(err) = state.repos.jobs.complete(job.id, worker_id, now_ms).await {
                 tracing::warn!(job_id = job.id, error = %err, "failed marking job done");
             }
         }
         Err(err) => {
+            crate::metrics::global().record_worker_job(job.job_type, false);
             let jitter = (job.id.unsigned_abs() * 137) % 1_000;
             let delay = compute_job_backoff_ms(job.attempts, jitter);
             let next_run = now_ms.saturating_add(delay);
