@@ -708,22 +708,13 @@ pub(super) async fn validate_target_album(
     Ok(Some(album))
 }
 
-/// Resolves an enabled storage strategy bound to `group_id`.
+/// Resolves an enabled storage strategy bound to `group_id` via the cached group strategy list.
 pub async fn resolve_group_strategy(
     state: &AppState,
     group_id: i64,
     requested_id: Option<i64>,
 ) -> Result<StorageStrategy, CoreError> {
-    let bound = state
-        .repos
-        .role_groups
-        .list_strategies_for_group(group_id)
-        .await?;
-    let enabled: Vec<StorageStrategy> = bound
-        .into_iter()
-        .map(|(s, _prio)| s)
-        .filter(|s| s.is_enabled)
-        .collect();
+    let enabled = state.group_strategies(group_id).await?;
 
     if let Some(target_id) = requested_id {
         if let Some(found) = enabled.into_iter().find(|s| s.id == target_id) {

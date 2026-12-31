@@ -10,7 +10,7 @@ use xlmage_core::{CoreError, RoleGroup, User, now_utc_ms};
 use xlmage_shared::{GUEST_GROUP_ID, Permission, PermissionSet, UserRole, UserStatus};
 
 use crate::error::AppError;
-use crate::state::{AppState, CachedApiToken, CachedSession};
+use crate::state::{AppState, CachedApiToken, CachedSession, unwrap_arc_core_error};
 
 pub const SESSION_COOKIE_NAME: &str = "xlmage_session";
 pub const DELETE_CSRF_COOKIE_NAME: &str = "xlmage_del_csrf";
@@ -257,43 +257,66 @@ async fn authenticate_session(state: &AppState, raw_session: &str) -> Result<Aut
         state.caches.invalidate_session(&token_hash).await;
     }
 
-    let Some(session) = state.repos.sessions.find_by_token_hash(&token_hash).await? else {
-        return Err(CoreError::Unauthorized("invalid session".to_string()));
-    };
-    if session.expires_at <= now_ms {
-        let _ = state.repos.sessions.delete_by_id(session.id).await;
-        return Err(CoreError::Unauthorized("session expired".to_string()));
-    }
-    let Some(user) = state.repos.users.find_by_id(session.user_id).await? else {
-        return Err(CoreError::Unauthorized("invalid session user".to_string()));
-    };
-    if user.status != UserStatus::Active {
-        let _ = state.repos.sessions.delete_all_for_user(user.id).await;
-        return Err(CoreError::Unauthorized("account is disabled".to_string()));
-    }
-    let group = state
-        .role_group(user.group_id)
-        .await?
-        .ok_or_else(|| CoreError::Unauthorized("user role group missing".to_string()))?;
+    let cached = state
+        .caches
+        .sessions
+        .try_get_with(token_hash.clone(), async {
+            let Some(session) = state.repos.sessions.find_by_token_hash(&token_hash).await? else {
+                return Err(CoreError::Unauthorized("invalid session".to_string()));
+            };
+            if session.expires_at <= now_ms {
+                let _ = state.repos.sessions.delete_by_id(session.id).await;
+                return Err(CoreError::Unauthorized("session expired".to_string()));
+            }
+            let Some(user) = state.repos.users.find_by_id(session.user_id).await? else {
+                return Err(CoreError::Unauthorized("invalid session user".to_string()));
+            };
+            if user.status != UserStatus::Active {
+                let _ = state.repos.sessions.delete_all_for_user(user.id).await;
+                return Err(CoreError::Unauthorized("account is disabled".to_string()));
+            }
+            let group = state
+                .role_group(user.group_id)
+                .await?
+                .ok_or_else(|| CoreError::Unauthorized("user role group missing".to_string()))?;
 
-    let epoch = state.caches.current_user_epoch(user.id);
-    let cached = CachedSession {
-        session: session.clone(),
-        user: user.clone(),
-        group: group.clone(),
-        user_epoch: epoch,
-    };
-    state.caches.insert_session(token_hash.clone(), cached).await;
+            let epoch = state.caches.current_user_epoch(user.id);
+            Ok::<_, CoreError>(CachedSession {
+                session,
+                user,
+                group,
+                user_epoch: epoch,
+            })
+        })
+        .await
+        .map_err(unwrap_arc_core_error)?;
 
     Ok(AuthContext {
-        user,
-        group,
+        user: cached.user,
+        group: cached.group,
         method: AuthMethod::Session {
-            session_id: session.id,
+            session_id: cached.session.id,
             token_hash,
-            csrf_token: session.csrf_token,
+            csrf_token: cached.session.csrf_token,
         },
     })
+}
+
+async fn maybe_touch_api_token(state: &AppState, token_id: i64, now_ms: i64) {
+    if state
+        .caches
+        .token_touch_debounce
+        .get(&token_id)
+        .await
+        .is_some()
+    {
+        return;
+    }
+    state.caches.token_touch_debounce.insert(token_id, ()).await;
+    let repo = state.repos.api_tokens.clone();
+    tokio::spawn(async move {
+        let _ = repo.touch_last_used(token_id, now_ms).await;
+    });
 }
 
 async fn authenticate_api_token(state: &AppState, raw_token: &str) -> Result<AuthContext, CoreError> {
@@ -309,6 +332,7 @@ async fn authenticate_api_token(state: &AppState, raw_token: &str) -> Result<Aut
             && cached.user.status == UserStatus::Active
             && constant_time_eq(cached.token.token_hash.as_bytes(), token_hash.as_bytes())
         {
+            maybe_touch_api_token(state, cached.token.id, now_ms).await;
             return Ok(AuthContext {
                 user: cached.user,
                 group: cached.group,
@@ -322,42 +346,47 @@ async fn authenticate_api_token(state: &AppState, raw_token: &str) -> Result<Aut
         state.caches.invalidate_api_token(&token_hash).await;
     }
 
-    let Some(token) = state.repos.api_tokens.find_by_token_hash(&token_hash).await? else {
-        return Err(CoreError::Unauthorized("invalid API token".to_string()));
-    };
-    if token.revoked_at.is_some() || token.expires_at.is_some_and(|exp| exp <= now_ms) {
-        return Err(CoreError::Unauthorized("API token revoked or expired".to_string()));
-    }
-    let Some(user) = state.repos.users.find_by_id(token.user_id).await? else {
-        return Err(CoreError::Unauthorized("API token owner not found".to_string()));
-    };
-    if user.status != UserStatus::Active {
-        return Err(CoreError::Unauthorized("account is disabled".to_string()));
-    }
-    let group = state
-        .role_group(user.group_id)
-        .await?
-        .ok_or_else(|| CoreError::Unauthorized("user role group missing".to_string()))?;
+    let cached = state
+        .caches
+        .api_tokens
+        .try_get_with(token_hash.clone(), async {
+            let Some(token) = state.repos.api_tokens.find_by_token_hash(&token_hash).await? else {
+                return Err(CoreError::Unauthorized("invalid API token".to_string()));
+            };
+            if token.revoked_at.is_some() || token.expires_at.is_some_and(|exp| exp <= now_ms) {
+                return Err(CoreError::Unauthorized("API token revoked or expired".to_string()));
+            }
+            let Some(user) = state.repos.users.find_by_id(token.user_id).await? else {
+                return Err(CoreError::Unauthorized("API token owner not found".to_string()));
+            };
+            if user.status != UserStatus::Active {
+                return Err(CoreError::Unauthorized("account is disabled".to_string()));
+            }
+            let group = state
+                .role_group(user.group_id)
+                .await?
+                .ok_or_else(|| CoreError::Unauthorized("user role group missing".to_string()))?;
 
-    // Best-effort last_used_at update without blocking auth on contention.
-    let _ = state.repos.api_tokens.touch_last_used(token.id, now_ms).await;
+            let epoch = state.caches.current_user_epoch(user.id);
+            Ok::<_, CoreError>(CachedApiToken {
+                token,
+                user,
+                group,
+                user_epoch: epoch,
+            })
+        })
+        .await
+        .map_err(unwrap_arc_core_error)?;
 
-    let epoch = state.caches.current_user_epoch(user.id);
-    let cached = CachedApiToken {
-        token: token.clone(),
-        user: user.clone(),
-        group: group.clone(),
-        user_epoch: epoch,
-    };
-    state.caches.insert_api_token(token_hash.clone(), cached).await;
+    maybe_touch_api_token(state, cached.token.id, now_ms).await;
 
     Ok(AuthContext {
-        user,
-        group,
+        user: cached.user,
+        group: cached.group,
         method: AuthMethod::ApiToken {
-            token_id: token.id,
+            token_id: cached.token.id,
             token_hash,
-            scopes: token.scopes,
+            scopes: cached.token.scopes,
         },
     })
 }

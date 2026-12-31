@@ -212,7 +212,7 @@ pub async fn profile(
         return lsky_err(status, err.public_detail());
     }
 
-    let stats = match state.repos.images.get_storage_stats(Some(auth.user.id)).await {
+    let stats = match state.storage_stats(Some(auth.user.id)).await {
         Ok(s) => s,
         Err(_) => return lsky_err(StatusCode::INTERNAL_SERVER_ERROR, "failed to load profile"),
     };
@@ -550,6 +550,7 @@ pub async fn delete_image(
             ..
         }) => {
             state.caches.invalidate_public_meta(short_id.as_str()).await;
+            state.caches.invalidate_stats();
             if object_marked_deleting {
                 state.caches.invalidate_object_variants(object_id).await;
                 state.job_notify.notify_one();

@@ -1,7 +1,7 @@
 //! Shared server state (`AppState`), `moka` caches with exact invalidation, setup wizard token
 //! lifecycle, and DB-backed `StrategyConfigLoader` for `OpenDalStorageRegistry`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -16,7 +16,8 @@ use xlmage_core::repo::{Database, Repositories};
 use xlmage_core::security::{KeyContext, SecretBox, TrustedProxies, constant_time_eq, generate_opaque_token, sha256_hex};
 use xlmage_core::{
     ApiToken, CoreError, ImageVariant, ImageWithObject, MediaLimits, MediaProcessor, RateLimiter,
-    RoleGroup, Session, StorageRegistry, StorageStrategy, TimestampMs, User, now_utc_ms,
+    RoleGroup, Session, StorageRegistry, StorageStatsOverview, StorageStrategy, TimestampMs, User,
+    now_utc_ms,
 };
 use xlmage_db::DatabaseHandle;
 use xlmage_media::DefaultMediaProcessor;
@@ -104,6 +105,13 @@ pub struct CachedApiToken {
     pub user_epoch: u64,
 }
 
+/// Cached image variant metadata: either a ready derivative or a short-lived pending marker.
+#[derive(Clone, Debug)]
+pub enum CachedVariant {
+    Ready(ImageVariant),
+    Pending(Instant),
+}
+
 /// Cached rendered SPA `index.html` shell after escaping & injecting site metadata.
 #[derive(Clone, Debug)]
 pub struct CachedIndexHtml {
@@ -121,16 +129,19 @@ pub struct CacheBundle {
     pub api_tokens: Cache<String, CachedApiToken>,
     pub settings: Cache<String, SystemSettings>,
     pub role_groups: Cache<i64, RoleGroup>,
+    pub group_strategies: Cache<i64, Vec<StorageStrategy>>,
     /// Only stores metadata for `active` + `public` images; never caches authorized bodies.
     pub public_meta: Cache<String, ImageWithObject>,
-    /// Ready variant metadata keyed by `(object_id, variant_key)`.
-    pub variant_meta: Cache<(i64, VariantKey), ImageVariant>,
+    /// Ready or short-lived pending variant metadata keyed by `(object_id, variant_key)`.
+    pub variant_meta: Cache<(i64, VariantKey), CachedVariant>,
     /// Weight-bounded RAM byte cache exclusively for hot `public`, non-fallback objects `<= 512 KiB`.
     pub media_bytes: Cache<String, Bytes>,
-    pub rendered_index: RwLock<Option<CachedIndexHtml>>,
+    /// Short-lived storage/dedup overview cache keyed by owner scope (`None` = global).
+    pub stats_overview: Cache<Option<i64>, StorageStatsOverview>,
+    /// Debounces asynchronous `api_tokens.touch_last_used` DB writes per token ID.
+    pub token_touch_debounce: Cache<i64, ()>,
+    pub rendered_index: Cache<(), CachedIndexHtml>,
     user_epochs: Mutex<HashMap<i64, u64>>,
-    user_sessions: Mutex<HashMap<i64, HashSet<String>>>,
-    user_tokens: Mutex<HashMap<i64, HashSet<String>>>,
 }
 
 impl CacheBundle {
@@ -159,6 +170,10 @@ impl CacheBundle {
                 .max_capacity(256)
                 .time_to_live(Duration::from_secs(300))
                 .build(),
+            group_strategies: Cache::builder()
+                .max_capacity(256)
+                .time_to_live(Duration::from_secs(300))
+                .build(),
             public_meta: Cache::builder()
                 .max_capacity(meta_cap)
                 .time_to_live(Duration::from_secs(120))
@@ -174,10 +189,19 @@ impl CacheBundle {
                 })
                 .time_to_live(Duration::from_secs(120))
                 .build(),
-            rendered_index: RwLock::new(None),
+            stats_overview: Cache::builder()
+                .max_capacity(512)
+                .time_to_live(Duration::from_secs(10))
+                .build(),
+            token_touch_debounce: Cache::builder()
+                .max_capacity(20_000)
+                .time_to_live(Duration::from_secs(60))
+                .build(),
+            rendered_index: Cache::builder()
+                .max_capacity(1)
+                .time_to_live(Duration::from_secs(300))
+                .build(),
             user_epochs: Mutex::new(HashMap::new()),
-            user_sessions: Mutex::new(HashMap::new()),
-            user_tokens: Mutex::new(HashMap::new()),
         }
     }
 
@@ -195,14 +219,7 @@ impl CacheBundle {
     }
 
     pub async fn insert_session(&self, token_hash: String, entry: CachedSession) {
-        let user_id = entry.user.id;
-        self.sessions.insert(token_hash.clone(), entry).await;
-        self.user_sessions
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .entry(user_id)
-            .or_default()
-            .insert(token_hash);
+        self.sessions.insert(token_hash, entry).await;
     }
 
     pub async fn invalidate_session(&self, token_hash: &str) {
@@ -210,61 +227,36 @@ impl CacheBundle {
     }
 
     pub async fn insert_api_token(&self, token_hash: String, entry: CachedApiToken) {
-        let user_id = entry.user.id;
-        self.api_tokens.insert(token_hash.clone(), entry).await;
-        self.user_tokens
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .entry(user_id)
-            .or_default()
-            .insert(token_hash);
+        self.api_tokens.insert(token_hash, entry).await;
     }
 
     pub async fn invalidate_api_token(&self, token_hash: &str) {
         self.api_tokens.invalidate(token_hash).await;
     }
 
-    /// Immediately bumps the user's revocation epoch and evicts all cached sessions and API tokens.
+    /// Immediately bumps the user's revocation epoch in O(1) so all cached sessions
+    /// and API tokens belonging to `user_id` fail epoch verification and evict lazily.
     pub async fn invalidate_user_auth(&self, user_id: i64) {
-        {
-            let mut epochs = self.user_epochs.lock().unwrap_or_else(|p| p.into_inner());
-            let next = epochs.entry(user_id).or_insert(0);
-            *next = next.wrapping_add(1);
-        }
-        let session_hashes: Vec<String> = self
-            .user_sessions
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .remove(&user_id)
-            .into_iter()
-            .flatten()
-            .collect();
-        for hash in session_hashes {
-            self.sessions.invalidate(&hash).await;
-        }
-        let token_hashes: Vec<String> = self
-            .user_tokens
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .remove(&user_id)
-            .into_iter()
-            .flatten()
-            .collect();
-        for hash in token_hashes {
-            self.api_tokens.invalidate(&hash).await;
-        }
+        let mut epochs = self.user_epochs.lock().unwrap_or_else(|p| p.into_inner());
+        let next = epochs.entry(user_id).or_insert(0);
+        *next = next.wrapping_add(1);
     }
 
     pub async fn invalidate_settings(&self) {
         self.settings.invalidate(SYSTEM_SETTINGS_KEY).await;
-        *self.rendered_index.write().await = None;
+        self.rendered_index.invalidate(&()).await;
     }
 
     pub async fn invalidate_role_group(&self, group_id: i64) {
         self.role_groups.invalidate(&group_id).await;
+        self.group_strategies.invalidate(&group_id).await;
         // Group policy changes (e.g., max_file_bytes / can_upload) must reflect in cached auth contexts.
         self.sessions.invalidate_all();
         self.api_tokens.invalidate_all();
+    }
+
+    pub fn invalidate_stats(&self) {
+        self.stats_overview.invalidate_all();
     }
 
     pub async fn invalidate_public_meta(&self, short_id: &str) {
@@ -540,6 +532,7 @@ impl AppState {
             .collect();
         let count = map.len();
         self.strategy_cache.store(Arc::new(map));
+        self.caches.group_strategies.invalidate_all();
         Ok(count)
     }
 
@@ -557,6 +550,7 @@ impl AppState {
             next.remove(&strategy_id);
             next
         });
+        self.caches.group_strategies.invalidate_all();
     }
 
     /// Returns a cloned [`StorageStrategy`] from the in-memory cache in O(1) lock-free time.
@@ -569,11 +563,9 @@ impl AppState {
         self.strategy_cache.load_full()
     }
 
-    /// Loads effective [`SystemSettings`] from cache or DB, falling back to config defaults.
+    /// Loads effective [`SystemSettings`] from cache or DB with single-flight coalescing,
+    /// falling back to config defaults.
     pub async fn system_settings(&self) -> Result<SystemSettings, CoreError> {
-        if let Some(cached) = self.caches.settings.get(SYSTEM_SETTINGS_KEY).await {
-            return Ok(cached);
-        }
         let default = SystemSettings {
             site_name: "xlmage".to_string(),
             site_description: None,
@@ -583,27 +575,89 @@ impl AppState {
             openapi_enabled: true,
             allow_public_gallery: true,
         };
-        let resolved = match self.repos.settings.get(SYSTEM_SETTINGS_KEY).await? {
-            Some(row) => serde_json::from_value::<SystemSettings>(row.value_json).unwrap_or(default),
-            None => default,
-        };
+        let repos = &self.repos;
         self.caches
             .settings
-            .insert(SYSTEM_SETTINGS_KEY.to_string(), resolved.clone())
-            .await;
-        Ok(resolved)
+            .try_get_with(SYSTEM_SETTINGS_KEY.to_string(), async {
+                let resolved = match repos.settings.get(SYSTEM_SETTINGS_KEY).await? {
+                    Some(row) => {
+                        serde_json::from_value::<SystemSettings>(row.value_json).unwrap_or(default)
+                    }
+                    None => default,
+                };
+                Ok::<_, CoreError>(resolved)
+            })
+            .await
+            .map_err(unwrap_arc_core_error)
     }
 
-    /// Loads a [`RoleGroup`] by ID via cache or DB.
+    /// Loads a [`RoleGroup`] by ID via cache or DB with single-flight coalescing.
+    /// Missing groups are never cached.
     pub async fn role_group(&self, group_id: i64) -> Result<Option<RoleGroup>, CoreError> {
-        if let Some(cached) = self.caches.role_groups.get(&group_id).await {
-            return Ok(Some(cached));
+        enum GroupLoadErr {
+            NotFound,
+            Db(CoreError),
         }
-        let Some(group) = self.repos.role_groups.find_by_id(group_id).await? else {
-            return Ok(None);
-        };
-        self.caches.role_groups.insert(group_id, group.clone()).await;
-        Ok(Some(group))
+
+        let repos = &self.repos;
+        let res = self
+            .caches
+            .role_groups
+            .try_get_with(group_id, async {
+                repos
+                    .role_groups
+                    .find_by_id(group_id)
+                    .await
+                    .map_err(GroupLoadErr::Db)?
+                    .ok_or(GroupLoadErr::NotFound)
+            })
+            .await;
+
+        match res {
+            Ok(group) => Ok(Some(group)),
+            Err(arc_err) => match Arc::try_unwrap(arc_err) {
+                Ok(GroupLoadErr::NotFound) => Ok(None),
+                Ok(GroupLoadErr::Db(err)) => Err(err),
+                Err(shared) => match shared.as_ref() {
+                    GroupLoadErr::NotFound => Ok(None),
+                    GroupLoadErr::Db(err) => Err(clone_core_error(err)),
+                },
+            },
+        }
+    }
+
+    /// Loads enabled [`StorageStrategy`] bindings for `group_id` via cache with single-flight coalescing.
+    pub async fn group_strategies(&self, group_id: i64) -> Result<Vec<StorageStrategy>, CoreError> {
+        let repos = &self.repos;
+        self.caches
+            .group_strategies
+            .try_get_with(group_id, async {
+                let bound = repos.role_groups.list_strategies_for_group(group_id).await?;
+                Ok::<_, CoreError>(
+                    bound
+                        .into_iter()
+                        .map(|(s, _prio)| s)
+                        .filter(|s| s.is_enabled)
+                        .collect(),
+                )
+            })
+            .await
+            .map_err(unwrap_arc_core_error)
+    }
+
+    /// Loads storage/dedup analytics overview with a short-lived single-flight cache.
+    pub async fn storage_stats(
+        &self,
+        owner_scope: Option<i64>,
+    ) -> Result<StorageStatsOverview, CoreError> {
+        let repos = &self.repos;
+        self.caches
+            .stats_overview
+            .try_get_with(owner_scope, async {
+                repos.images.get_storage_stats(owner_scope).await
+            })
+            .await
+            .map_err(unwrap_arc_core_error)
     }
 
     /// Loads a strategy summary (secret-free) by decrypting `config_enc`.
@@ -700,4 +754,25 @@ impl AppState {
             tracing::warn!(action, error = %err, "failed to record audit log");
         }
     }
+}
+
+pub(crate) fn clone_core_error(err: &CoreError) -> CoreError {
+    match err {
+        CoreError::NotFound(m) => CoreError::NotFound(m.clone()),
+        CoreError::Expired(m) => CoreError::Expired(m.clone()),
+        CoreError::Forbidden(m) => CoreError::Forbidden(m.clone()),
+        CoreError::Unauthorized(m) => CoreError::Unauthorized(m.clone()),
+        CoreError::Conflict(m) => CoreError::Conflict(m.clone()),
+        CoreError::InvalidRequest(m) => CoreError::InvalidRequest(m.clone()),
+        CoreError::Storage(m) => CoreError::Storage(m.clone()),
+        CoreError::Database(m) => CoreError::Database(m.clone()),
+        CoreError::ServiceUnavailable(m) => CoreError::ServiceUnavailable(m.clone()),
+        CoreError::Config(m) => CoreError::Config(m.clone()),
+        CoreError::Internal(m) => CoreError::Internal(m.clone()),
+        other => CoreError::Shared(other.code()),
+    }
+}
+
+pub(crate) fn unwrap_arc_core_error(arc_err: Arc<CoreError>) -> CoreError {
+    Arc::try_unwrap(arc_err).unwrap_or_else(|shared| clone_core_error(shared.as_ref()))
 }

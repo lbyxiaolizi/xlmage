@@ -3,6 +3,7 @@
 
 use std::pin::Pin;
 use std::task::{Context, Poll};
+use std::time::{Duration, Instant};
 
 use axum::body::Body;
 use axum::http::{HeaderValue, StatusCode, header};
@@ -14,7 +15,7 @@ use xlmage_shared::{VariantKey, is_svg_mime};
 
 use crate::error::AppError;
 use crate::metrics::{CacheMetric, global as metrics_global};
-use crate::state::MEDIA_RAM_CACHE_MAX_BYTES;
+use crate::state::{CachedVariant, MEDIA_RAM_CACHE_MAX_BYTES, unwrap_arc_core_error};
 use crate::urls::apply_media_response_headers;
 
 use super::PRESIGN_GET_TTL_SECS;
@@ -47,6 +48,8 @@ impl Stream for CoreByteStreamAdapter {
     }
 }
 
+const VARIANT_PENDING_NEGATIVE_TTL: Duration = Duration::from_secs(2);
+
 struct ResolvedTarget {
     object_key: String,
     mime: String,
@@ -67,36 +70,47 @@ async fn resolve_target(req: &MediaRequest<'_>) -> Result<ResolvedTarget, CoreEr
     };
 
     if let Some(variant_key) = req.variant.to_variant_key() {
-        let cached_var = req
-            .state
-            .caches
-            .variant_meta
-            .get(&(req.item.object.id, variant_key))
-            .await;
+        let cache_key = (req.item.object.id, variant_key);
+        let cached_var = match req.state.caches.variant_meta.get(&cache_key).await {
+            Some(CachedVariant::Ready(v)) => {
+                metrics_global().record_cache_lookup(CacheMetric::VariantMeta, true);
+                Some(Some(v))
+            }
+            Some(CachedVariant::Pending(ts)) if ts.elapsed() < VARIANT_PENDING_NEGATIVE_TTL => {
+                metrics_global().record_cache_lookup(CacheMetric::VariantMeta, true);
+                Some(None)
+            }
+            Some(CachedVariant::Pending(_)) => {
+                req.state.caches.variant_meta.invalidate(&cache_key).await;
+                None
+            }
+            None => None,
+        };
 
         let resolved_variant = match cached_var {
-            Some(v) => {
-                metrics_global().record_cache_lookup(CacheMetric::VariantMeta, true);
-                Some(v)
-            }
+            Some(opt) => opt,
             None => {
                 metrics_global().record_cache_lookup(CacheMetric::VariantMeta, false);
-                match req
+                let repos = &req.state.repos;
+                let loaded = req
                     .state
-                    .repos
-                    .image_variants
-                    .find_by_object_and_key(req.item.object.id, variant_key)
-                    .await?
-                {
-                    Some(v) => {
-                        req.state
-                            .caches
-                            .variant_meta
-                            .insert((req.item.object.id, variant_key), v.clone())
-                            .await;
-                        Some(v)
-                    }
-                    None => None,
+                    .caches
+                    .variant_meta
+                    .try_get_with(cache_key, async {
+                        match repos
+                            .image_variants
+                            .find_by_object_and_key(cache_key.0, cache_key.1)
+                            .await?
+                        {
+                            Some(v) => Ok::<_, CoreError>(CachedVariant::Ready(v)),
+                            None => Ok(CachedVariant::Pending(Instant::now())),
+                        }
+                    })
+                    .await
+                    .map_err(unwrap_arc_core_error)?;
+                match loaded {
+                    CachedVariant::Ready(v) => Some(v),
+                    CachedVariant::Pending(_) => None,
                 }
             }
         };

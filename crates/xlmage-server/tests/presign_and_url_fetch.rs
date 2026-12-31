@@ -112,6 +112,7 @@ impl TestServer {
                 trusted_proxies: vec!["127.0.0.1/32".to_string()],
                 global_max_body_bytes: 512 * 1024,
                 request_timeout_secs: 30,
+                ..ServerConfig::default()
             },
             security: SecurityConfig {
                 master_key: Some((*master_key).clone()),

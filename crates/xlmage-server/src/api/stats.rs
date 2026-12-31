@@ -74,7 +74,7 @@ pub async fn stats_overview(
         }
     };
 
-    let stats = match state.repos.images.get_storage_stats(owner_scope).await {
+    let stats = match state.storage_stats(owner_scope).await {
         Ok(s) => s,
         Err(err) => return AppError::from_core(err, instance, trace_id).into_response(),
     };

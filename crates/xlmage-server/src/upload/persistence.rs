@@ -186,6 +186,7 @@ pub(super) async fn persist_uploaded_image(
     let image = created_image.ok_or_else(|| {
         CoreError::Conflict("upload conflicted with concurrent deduplication".to_string())
     })?;
+    state.caches.invalidate_stats();
 
     Ok(PersistedUpload {
         image,
@@ -202,7 +203,7 @@ pub(super) async fn persist_instant_image(
     album_db_id: Option<i64>,
     now_ms: i64,
 ) -> Result<ImageRecord, CoreError> {
-    state
+    let image = state
         .repos
         .images
         .create_deduplicated_image(object_id, img_rec, album_db_id, now_ms)
@@ -211,7 +212,9 @@ pub(super) async fn persist_instant_image(
             CoreError::Conflict(
                 "existing object is no longer active; direct upload required".to_string(),
             )
-        })
+        })?;
+    state.caches.invalidate_stats();
+    Ok(image)
 }
 
 pub(super) struct PersistPresignedInput<'a> {
@@ -379,6 +382,7 @@ pub(super) async fn persist_presigned_image(
     let image = created_image.ok_or_else(|| {
         CoreError::Conflict("presigned upload conflicted with concurrent deduplication".to_string())
     })?;
+    state.caches.invalidate_stats();
 
     Ok(PersistedUpload {
         image,

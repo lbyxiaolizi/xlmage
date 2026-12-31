@@ -1,6 +1,8 @@
 //! Public URL builders (strictly derived from `config.server.public_base_url`),
 //! shared image read authorization guard (`authorize_image_read`), and DTO mappers.
 
+use std::sync::Arc;
+
 use axum::http::{HeaderValue, header};
 use axum::response::Response;
 use xlmage_core::security::join_public_url;
@@ -16,7 +18,7 @@ use xlmage_shared::{
 };
 
 use crate::auth::AuthContext;
-use crate::state::AppState;
+use crate::state::{AppState, clone_core_error};
 
 /// Generates gateway URLs strictly from `public_base_url`.
 pub fn image_gateway_url(public_base_url: &str, short_id: &str) -> Result<String, CoreError> {
@@ -166,44 +168,67 @@ pub fn authorize_image_read(
     }
 }
 
-/// Loads an image + physical object by `short_id`, consulting the public-only `moka` cache first.
+/// Loads an image + physical object by `short_id`, consulting the public-only `moka` cache first
+/// and coalescing concurrent cold misses via `try_get_with`.
+///
+/// Non-public, expired, deleted, quarantined, and missing rows are never inserted into `public_meta`.
 pub async fn load_image_with_object(
     state: &AppState,
     short_id: &str,
 ) -> Result<Option<ImageWithObject>, CoreError> {
-    if let Some(cached) = state.caches.public_meta.get(short_id).await
-        && cached.image.state == ImageState::Active
-        && cached.image.visibility == ImageVisibility::Public
-    {
+    enum PublicMetaLoadErr {
+        NotFound,
+        NonPublic(Box<ImageWithObject>),
+        Db(CoreError),
+    }
+
+    if let Some(cached) = state.caches.public_meta.get(short_id).await {
         let now_ms = now_utc_ms();
-        if cached.image.expires_at.is_some_and(|exp| exp <= now_ms) {
-            state.caches.invalidate_public_meta(short_id).await;
-        } else {
+        if cached.image.state == ImageState::Active
+            && cached.image.visibility == ImageVisibility::Public
+            && cached.image.expires_at.is_none_or(|exp| exp > now_ms)
+        {
             return Ok(Some(cached));
         }
+        state.caches.invalidate_public_meta(short_id).await;
     }
 
-    let Some(item) = state
-        .repos
-        .images
-        .find_with_object_by_short_id(short_id)
-        .await?
-    else {
-        return Ok(None);
-    };
+    let repos = &state.repos;
+    let result = state
+        .caches
+        .public_meta
+        .try_get_with(short_id.to_string(), async {
+            let item = repos
+                .images
+                .find_with_object_by_short_id(short_id)
+                .await
+                .map_err(PublicMetaLoadErr::Db)?
+                .ok_or(PublicMetaLoadErr::NotFound)?;
 
-    if item.image.state == ImageState::Active
-        && item.image.visibility == ImageVisibility::Public
-        && item.image.expires_at.is_none_or(|exp| exp > now_utc_ms())
-    {
-        state
-            .caches
-            .public_meta
-            .insert(short_id.to_string(), item.clone())
-            .await;
+            if item.image.state == ImageState::Active
+                && item.image.visibility == ImageVisibility::Public
+                && item.image.expires_at.is_none_or(|exp| exp > now_utc_ms())
+            {
+                Ok(item)
+            } else {
+                Err(PublicMetaLoadErr::NonPublic(Box::new(item)))
+            }
+        })
+        .await;
+
+    match result {
+        Ok(item) => Ok(Some(item)),
+        Err(arc_err) => match Arc::try_unwrap(arc_err) {
+            Ok(PublicMetaLoadErr::NotFound) => Ok(None),
+            Ok(PublicMetaLoadErr::NonPublic(item)) => Ok(Some(*item)),
+            Ok(PublicMetaLoadErr::Db(err)) => Err(err),
+            Err(shared) => match shared.as_ref() {
+                PublicMetaLoadErr::NotFound => Ok(None),
+                PublicMetaLoadErr::NonPublic(item) => Ok(Some(item.as_ref().clone())),
+                PublicMetaLoadErr::Db(err) => Err(clone_core_error(err)),
+            },
+        },
     }
-
-    Ok(Some(item))
 }
 
 /// Applies strict `Content-Type`, `Cache-Control`, `X-Content-Type-Options`, and SVG sandbox headers.

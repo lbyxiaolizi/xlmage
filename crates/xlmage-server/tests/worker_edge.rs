@@ -93,6 +93,7 @@ async fn setup_state_with_object(name: &str) -> (TempWorkspace, AppState, Storag
             trusted_proxies: vec!["127.0.0.1/32".to_string()],
             global_max_body_bytes: 10 * 1024 * 1024,
             request_timeout_secs: 30,
+            ..ServerConfig::default()
         },
         security: SecurityConfig {
             master_key: Some((*master_key).clone()),
@@ -444,7 +445,10 @@ async fn generate_variants_retry_deletes_superseded_keys_and_retains_new_keys() 
             .get(&(obj.id, new_v.variant_key))
             .await
             .expect("variant_meta updated");
-        assert_eq!(cached.object_key, new_v.object_key);
+        let xlmage_server::state::CachedVariant::Ready(cached_variant) = cached else {
+            panic!("expected CachedVariant::Ready after generation, got {cached:?}");
+        };
+        assert_eq!(cached_variant.object_key, new_v.object_key);
     }
 
     let variant_files = collect_files(&ws.storage_root().join("variants"));

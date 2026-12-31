@@ -100,16 +100,28 @@ pub(crate) async fn resolve_gateway_access(
     }
     metrics_global().record_cache_lookup(CacheMetric::PublicMeta, false);
 
+    // Load metadata first (coalesced via single-flight try_get_with) so cold misses for
+    // active public images skip session/token authentication completely.
+    let item = load_image_with_object(state, short_id.as_str())
+        .await?
+        .ok_or_else(|| CoreError::NotFound("image not found".to_string()))?;
+
+    if item.image.state == ImageState::Active
+        && item.image.visibility == ImageVisibility::Public
+        && item.image.expires_at.is_none_or(|exp| exp > now_ms)
+    {
+        return Ok(ResolvedMedia {
+            item,
+            access: AccessMode::Public,
+        });
+    }
+
     // Browsers may carry a stale session cookie when viewing a public image in <img>;
     // treat invalid auth on read-gateway as anonymous so public assets stay readable,
     // while private images still fail closed (404).
     let auth = resolve_optional_auth(state, headers)
         .await
         .unwrap_or_default();
-
-    let item = load_image_with_object(state, short_id.as_str())
-        .await?
-        .ok_or_else(|| CoreError::NotFound("image not found".to_string()))?;
 
     authorize_image_read(&item, auth.as_ref(), now_ms)?;
 

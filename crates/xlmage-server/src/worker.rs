@@ -18,7 +18,7 @@ use xlmage_core::{
 };
 use xlmage_shared::{StorageObjectState, VariantKey, is_svg_mime};
 
-use crate::state::AppState;
+use crate::state::{AppState, CachedVariant};
 
 /// Default job lease duration (120s, `docs/design.md` 6.4).
 pub const JOB_LEASE_MS: i64 = 120_000;
@@ -352,7 +352,10 @@ pub async fn handle_generate_variants(state: &AppState, object_id: i64) -> Resul
         state
             .caches
             .variant_meta
-            .insert((object_id, variant.variant_key), variant)
+            .insert(
+                (object_id, variant.variant_key),
+                CachedVariant::Ready(variant),
+            )
             .await;
     }
     for old_key in replaced_keys {
@@ -459,6 +462,7 @@ pub async fn run_ttl_sweep_once(state: &AppState) -> Result<usize, CoreError> {
 
     let cleanup_ids = state.repos.images.list_expired_for_cleanup(100).await?;
     let mut woke_delete = false;
+    let mut stats_dirty = !expired_ids.is_empty();
     for id in &cleanup_ids {
         if let DeleteImageOutcome::Deleted {
             object_id,
@@ -472,7 +476,11 @@ pub async fn run_ttl_sweep_once(state: &AppState) -> Result<usize, CoreError> {
         {
             state.caches.invalidate_object_variants(object_id).await;
             woke_delete = true;
+            stats_dirty = true;
         }
+    }
+    if stats_dirty {
+        state.caches.invalidate_stats();
     }
     if woke_delete {
         state.job_notify.notify_one();

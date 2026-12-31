@@ -21,7 +21,7 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::io::Write as _;
 use std::sync::OnceLock;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use axum::body::Body;
 use axum::extract::{Path, State};
@@ -43,7 +43,6 @@ pub struct AdminAssets;
 
 const ADMIN_CSP: &str = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' http: https: data: blob:; connect-src 'self'; worker-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'self'";
 const DEFAULT_SITE_DESCRIPTION: &str = "基于 Rust 构建的轻量、安全、单二进制自托管图床。";
-const RENDERED_INDEX_TTL: Duration = Duration::from_secs(300);
 
 #[derive(Clone, Debug)]
 struct PrecomputedAsset {
@@ -231,32 +230,28 @@ async fn serve_asset_path(
 }
 
 async fn serve_index_html(state: &AppState, headers: &HeaderMap, head_only: bool) -> Response {
-    if let Some(cached) = load_fresh_rendered_index(state).await {
-        return respond_with_cached_index(headers, &cached, head_only);
+    let compiled = state
+        .caches
+        .rendered_index
+        .try_get_with((), async {
+            let index = AdminAssets::get("index.html").ok_or(())?;
+            let raw_html = String::from_utf8_lossy(&index.data);
+            let settings = state.system_settings().await.unwrap_or_default();
+            let injected = inject_site_meta(
+                &raw_html,
+                &settings.site_name,
+                settings.site_description.as_deref(),
+            );
+            Ok::<_, ()>(compile_cached_index_html(Bytes::from(
+                injected.into_bytes(),
+            )))
+        })
+        .await;
+
+    match compiled {
+        Ok(entry) => respond_with_cached_index(headers, &entry, head_only),
+        Err(_) => not_found_response(),
     }
-
-    let Some(index) = AdminAssets::get("index.html") else {
-        return not_found_response();
-    };
-    let raw_html = String::from_utf8_lossy(&index.data);
-    let settings = state.system_settings().await.unwrap_or_default();
-    let injected = inject_site_meta(
-        &raw_html,
-        &settings.site_name,
-        settings.site_description.as_deref(),
-    );
-    let compiled = compile_cached_index_html(Bytes::from(injected.into_bytes()));
-    let resp = respond_with_cached_index(headers, &compiled, head_only);
-    *state.caches.rendered_index.write().await = Some(compiled);
-    resp
-}
-
-async fn load_fresh_rendered_index(state: &AppState) -> Option<CachedIndexHtml> {
-    let guard = state.caches.rendered_index.read().await;
-    guard
-        .as_ref()
-        .filter(|entry| entry.cached_at.elapsed() < RENDERED_INDEX_TTL)
-        .cloned()
 }
 
 fn compile_cached_index_html(raw: Bytes) -> CachedIndexHtml {

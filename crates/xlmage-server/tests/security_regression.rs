@@ -90,6 +90,7 @@ impl TestServer {
                 trusted_proxies,
                 global_max_body_bytes: 10 * 1024 * 1024,
                 request_timeout_secs: 30,
+                ..ServerConfig::default()
             },
             security: SecurityConfig {
                 master_key: Some((*master_key).clone()),

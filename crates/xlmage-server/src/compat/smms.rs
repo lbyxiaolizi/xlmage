@@ -377,6 +377,7 @@ async fn delete_image_impl(
                         .caches
                         .invalidate_public_meta(img.short_id.as_str())
                         .await;
+                    state.caches.invalidate_stats();
                     if object_marked_deleting {
                         state.caches.invalidate_object_variants(object_id).await;
                         state.job_notify.notify_one();
@@ -500,6 +501,7 @@ async fn delete_image_impl(
             ..
         }) => {
             state.caches.invalidate_public_meta(short_id.as_str()).await;
+            state.caches.invalidate_stats();
             if object_marked_deleting {
                 state.caches.invalidate_object_variants(object_id).await;
                 state.job_notify.notify_one();
@@ -560,7 +562,7 @@ pub async fn profile(
         return smms_app_error(AppError::from_core(err, instance, &trace_id), &trace_id);
     }
 
-    let stats = match state.repos.images.get_storage_stats(Some(auth.user.id)).await {
+    let stats = match state.storage_stats(Some(auth.user.id)).await {
         Ok(s) => s,
         Err(_) => {
             return smms_err(

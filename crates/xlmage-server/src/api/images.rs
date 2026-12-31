@@ -449,6 +449,7 @@ pub async fn delete_image(
             ..
         }) => {
             state.caches.invalidate_public_meta(short_id.as_str()).await;
+            state.caches.invalidate_stats();
             if object_marked_deleting {
                 state.caches.invalidate_object_variants(object_id).await;
                 state.job_notify.notify_one();
@@ -543,6 +544,7 @@ pub async fn restore_image(
             ..
         }) => {
             state.caches.invalidate_public_meta(short_id.as_str()).await;
+            state.caches.invalidate_stats();
             state
                 .record_audit(
                     Some(auth.user.id),
@@ -652,6 +654,9 @@ pub async fn batch_restore_images(
         }
     }
 
+    if !succeeded_ids.is_empty() {
+        state.caches.invalidate_stats();
+    }
     let res = BatchOperationResponse {
         requested: ids.len(),
         succeeded: succeeded_ids.len(),
@@ -947,6 +952,9 @@ pub async fn batch_delete_images(
         }
     }
 
+    if !succeeded_ids.is_empty() {
+        state.caches.invalidate_stats();
+    }
     if any_marked_deleting {
         state.job_notify.notify_one();
     }
@@ -1120,6 +1128,7 @@ async fn execute_delete_by_token(
                 .caches
                 .invalidate_public_meta(img.short_id.as_str())
                 .await;
+            state.caches.invalidate_stats();
             if object_marked_deleting {
                 state.caches.invalidate_object_variants(object_id).await;
                 state.job_notify.notify_one();

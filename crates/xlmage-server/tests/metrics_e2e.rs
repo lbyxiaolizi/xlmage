@@ -159,6 +159,7 @@ fn test_config(ws: &TempWorkspace, bind: &str, telemetry: TelemetryConfig) -> Ap
             trusted_proxies: vec!["127.0.0.1/32".to_string()],
             global_max_body_bytes: 10 * 1024 * 1024,
             request_timeout_secs: 30,
+            ..ServerConfig::default()
         },
         security: SecurityConfig {
             master_key: Some((*master_key).clone()),
