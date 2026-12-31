@@ -62,7 +62,9 @@ pub struct MetricsRegistry {
     http_requests: [[AtomicU64; STATUS_CLASS_LABELS.len()]; METHOD_LABELS.len()],
     http_duration_buckets: [AtomicU64; HTTP_DURATION_BUCKETS.len() + 1],
     http_duration_sum_nanos: AtomicU64,
+    http_in_flight: AtomicU64,
     rate_limit_rejections: AtomicU64,
+    load_shed_rejections: AtomicU64,
     cache_requests: [[AtomicU64; CACHE_RESULT_LABELS.len()]; CACHE_LABELS.len()],
     worker_jobs: [[AtomicU64; JOB_RESULT_LABELS.len()]; JOB_TYPE_LABELS.len()],
     build_version: &'static str,
@@ -86,7 +88,9 @@ impl MetricsRegistry {
             http_requests: std::array::from_fn(|_| std::array::from_fn(|_| AtomicU64::new(0))),
             http_duration_buckets: std::array::from_fn(|_| AtomicU64::new(0)),
             http_duration_sum_nanos: AtomicU64::new(0),
+            http_in_flight: AtomicU64::new(0),
             rate_limit_rejections: AtomicU64::new(0),
+            load_shed_rejections: AtomicU64::new(0),
             cache_requests: std::array::from_fn(|_| std::array::from_fn(|_| AtomicU64::new(0))),
             worker_jobs: std::array::from_fn(|_| std::array::from_fn(|_| AtomicU64::new(0))),
             build_version,
@@ -104,7 +108,9 @@ impl MetricsRegistry {
             bucket.store(0, Ordering::Relaxed);
         }
         self.http_duration_sum_nanos.store(0, Ordering::Relaxed);
+        self.http_in_flight.store(0, Ordering::Relaxed);
         self.rate_limit_rejections.store(0, Ordering::Relaxed);
+        self.load_shed_rejections.store(0, Ordering::Relaxed);
         for row in &self.cache_requests {
             for cell in row {
                 cell.store(0, Ordering::Relaxed);
@@ -136,9 +142,35 @@ impl MetricsRegistry {
             .fetch_add(nanos, Ordering::Relaxed);
     }
 
+    /// Increments the in-flight HTTP request gauge.
+    pub fn inc_http_in_flight(&self) {
+        self.http_in_flight.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Decrements the in-flight HTTP request gauge without wrapping below zero.
+    pub fn dec_http_in_flight(&self) {
+        let mut current = self.http_in_flight.load(Ordering::Relaxed);
+        while current > 0 {
+            match self.http_in_flight.compare_exchange_weak(
+                current,
+                current - 1,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(next) => current = next,
+            }
+        }
+    }
+
     /// Increments the HTTP `429 Too Many Requests` rate-limit rejection counter.
     pub fn record_rate_limit_rejection(&self) {
         self.rate_limit_rejections.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Increments the HTTP `503 Service Unavailable` load-shedding rejection counter.
+    pub fn record_load_shed_rejection(&self) {
+        self.load_shed_rejections.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Records a gateway cache lookup result (`hit` or `miss`).
@@ -205,6 +237,16 @@ impl MetricsRegistry {
         );
 
         out.push_str(
+            "# HELP xlmage_http_in_flight_requests Current number of in-flight HTTP requests being handled.\n",
+        );
+        out.push_str("# TYPE xlmage_http_in_flight_requests gauge\n");
+        let _ = writeln!(
+            out,
+            "xlmage_http_in_flight_requests {}",
+            self.http_in_flight.load(Ordering::Relaxed)
+        );
+
+        out.push_str(
             "# HELP xlmage_rate_limit_rejections_total Total number of HTTP 429 rate-limit rejections.\n",
         );
         out.push_str("# TYPE xlmage_rate_limit_rejections_total counter\n");
@@ -212,6 +254,16 @@ impl MetricsRegistry {
             out,
             "xlmage_rate_limit_rejections_total {}",
             self.rate_limit_rejections.load(Ordering::Relaxed)
+        );
+
+        out.push_str(
+            "# HELP xlmage_load_shed_rejections_total Total number of HTTP 503 load-shedding rejections.\n",
+        );
+        out.push_str("# TYPE xlmage_load_shed_rejections_total counter\n");
+        let _ = writeln!(
+            out,
+            "xlmage_load_shed_rejections_total {}",
+            self.load_shed_rejections.load(Ordering::Relaxed)
         );
 
         out.push_str(
@@ -391,7 +443,12 @@ mod tests {
             StatusCode::TOO_MANY_REQUESTS,
             Duration::from_millis(2),
         );
+        reg.inc_http_in_flight();
+        reg.inc_http_in_flight();
+        reg.dec_http_in_flight();
         reg.record_rate_limit_rejection();
+        reg.record_load_shed_rejection();
+        reg.record_load_shed_rejection();
         reg.record_cache_lookup(CacheMetric::PublicMeta, true);
         reg.record_cache_lookup(CacheMetric::PublicMeta, false);
         reg.record_cache_lookup(CacheMetric::VariantMeta, true);
@@ -406,7 +463,9 @@ mod tests {
         assert!(text.contains("# HELP xlmage_http_requests_total "));
         assert!(text.contains("# TYPE xlmage_http_requests_total counter\n"));
         assert!(text.contains("# TYPE xlmage_http_request_duration_seconds histogram\n"));
+        assert!(text.contains("# TYPE xlmage_http_in_flight_requests gauge\n"));
         assert!(text.contains("# TYPE xlmage_rate_limit_rejections_total counter\n"));
+        assert!(text.contains("# TYPE xlmage_load_shed_rejections_total counter\n"));
         assert!(text.contains("# TYPE xlmage_cache_requests_total counter\n"));
         assert!(text.contains("# TYPE xlmage_worker_jobs_total counter\n"));
         assert!(text.contains("# TYPE xlmage_build_info gauge\n"));
@@ -428,7 +487,9 @@ mod tests {
         assert!(text.contains("xlmage_http_request_duration_seconds_sum 12.1645\n"));
         assert!(text.contains("xlmage_http_request_duration_seconds_count 5\n"));
 
+        assert!(text.contains("xlmage_http_in_flight_requests 1\n"));
         assert!(text.contains("xlmage_rate_limit_rejections_total 1\n"));
+        assert!(text.contains("xlmage_load_shed_rejections_total 2\n"));
         assert!(text.contains("xlmage_cache_requests_total{cache=\"public_meta\",result=\"hit\"} 1\n"));
         assert!(text.contains("xlmage_cache_requests_total{cache=\"public_meta\",result=\"miss\"} 1\n"));
         assert!(text.contains("xlmage_cache_requests_total{cache=\"variant_meta\",result=\"hit\"} 1\n"));
@@ -448,7 +509,9 @@ mod tests {
     fn registry_reset_clears_counters_and_preserves_version() {
         let reg = MetricsRegistry::with_version("9.9.9");
         reg.record_http_request(&Method::GET, StatusCode::OK, Duration::from_secs(1));
+        reg.inc_http_in_flight();
         reg.record_rate_limit_rejection();
+        reg.record_load_shed_rejection();
         reg.record_cache_lookup(CacheMetric::MediaBytes, true);
         reg.record_worker_job(JobType::DeleteObject, false);
 
@@ -457,7 +520,9 @@ mod tests {
         assert!(text.contains("xlmage_http_requests_total{method=\"GET\",status_class=\"2xx\"} 0\n"));
         assert!(text.contains("xlmage_http_request_duration_seconds_sum 0\n"));
         assert!(text.contains("xlmage_http_request_duration_seconds_count 0\n"));
+        assert!(text.contains("xlmage_http_in_flight_requests 0\n"));
         assert!(text.contains("xlmage_rate_limit_rejections_total 0\n"));
+        assert!(text.contains("xlmage_load_shed_rejections_total 0\n"));
         assert!(text.contains("xlmage_cache_requests_total{cache=\"media_bytes\",result=\"hit\"} 0\n"));
         assert!(text.contains("xlmage_worker_jobs_total{job_type=\"delete_object\",result=\"failed\"} 0\n"));
         assert!(text.contains("xlmage_build_info{version=\"9.9.9\"} 1\n"));

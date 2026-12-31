@@ -80,6 +80,20 @@ impl AppError {
         }
     }
 
+    pub fn overloaded(
+        retry_after_secs: u64,
+        instance: impl Into<String>,
+        trace_id: impl Into<String>,
+    ) -> Self {
+        Self {
+            code: ApiErrorCode::ServiceUnavailable,
+            detail: "server is at capacity; please retry shortly".to_string(),
+            instance: instance.into(),
+            trace_id: trace_id.into(),
+            retry_after_secs: Some(retry_after_secs.max(1)),
+        }
+    }
+
     pub fn into_problem_details(self) -> (StatusCode, ProblemDetails, Option<u64>) {
         let status = StatusCode::from_u16(self.code.http_status())
             .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);

@@ -423,6 +423,7 @@ pub struct AppState {
     pub rate_limiter: Arc<RateLimiter>,
     pub caches: Arc<CacheBundle>,
     pub trusted_proxies: Arc<TrustedProxies>,
+    pub in_flight_semaphore: Option<Arc<Semaphore>>,
     pub argon2_semaphore: Arc<Semaphore>,
     pub setup: Arc<SetupWizardState>,
     pub job_notify: Arc<Notify>,
@@ -493,6 +494,13 @@ impl AppState {
 
         let caches = Arc::new(CacheBundle::new(config.cache.memory_max_bytes));
         let rate_limiter = Arc::new(RateLimiter::default());
+        let in_flight_semaphore = if config.server.max_in_flight_requests > 0 {
+            Some(Arc::new(Semaphore::new(
+                config.server.max_in_flight_requests,
+            )))
+        } else {
+            None
+        };
 
         Ok(Self {
             config: Arc::new(config),
@@ -506,6 +514,7 @@ impl AppState {
             rate_limiter,
             caches,
             trusted_proxies: Arc::new(trusted_proxies),
+            in_flight_semaphore,
             argon2_semaphore: Arc::new(Semaphore::new(DEFAULT_ARGON2_CONCURRENCY)),
             setup,
             job_notify: Arc::new(Notify::new()),

@@ -39,6 +39,7 @@ pub struct ServerConfig {
     pub trusted_proxies: Vec<String>,
     pub global_max_body_bytes: u64,
     pub request_timeout_secs: u64,
+    pub max_in_flight_requests: usize,
 }
 
 impl Default for ServerConfig {
@@ -49,6 +50,7 @@ impl Default for ServerConfig {
             trusted_proxies: vec!["127.0.0.1/32".to_string(), "10.0.0.0/8".to_string()],
             global_max_body_bytes: 52_428_800, // 50 MiB
             request_timeout_secs: 60,
+            max_in_flight_requests: 1024,
         }
     }
 }
@@ -267,6 +269,9 @@ impl AppConfig {
             }
             "SERVER__REQUEST_TIMEOUT_SECS" => {
                 self.server.request_timeout_secs = parse_env_u64(&normalized, value)?;
+            }
+            "SERVER__MAX_IN_FLIGHT_REQUESTS" => {
+                self.server.max_in_flight_requests = parse_env_usize(&normalized, value)?;
             }
             "SECURITY__MASTER_KEY" => {
                 self.security.master_key = if value.trim().is_empty() {
