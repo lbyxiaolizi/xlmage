@@ -1,0 +1,247 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  packages: write
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_VERSION: "1.100.1"
+  TRUNK_VERSION: "0.22.2"
+  WASM_BINDGEN_VERSION: "0.2.130"
+  BINARYEN_VERSION: "version_134.a"
+
+jobs:
+  wasm:
+    name: Build WASM frontend & hasher
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain with wasm32 target
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+          targets: wasm32-unknown-unknown
+
+      - name: Install binaryen (wasm-opt)
+        run: |
+          set -euo pipefail
+          case "$(uname -m)" in
+            x86_64)  ARCH="x86_64";  SHA256="1d36402f83ccef82f7d53ed5cc4a1f55b73b4e9e141e469397cdcdc33d46f6dd" ;;
+            aarch64) ARCH="aarch64"; SHA256="9dee1c7735f4aaff2a18bd62b6087147f49dff66e709de436ffa7560a208c4df" ;;
+            *) echo "Unsupported architecture: $(uname -m)" >&2; exit 1 ;;
+          esac
+          TARBALL="binaryen-${BINARYEN_VERSION}-${ARCH}-linux.tar.gz"
+          curl -fsSL -o "/tmp/${TARBALL}" \
+            "https://github.com/WebAssembly/binaryen/releases/download/${BINARYEN_VERSION}/${TARBALL}"
+          echo "${SHA256}  /tmp/${TARBALL}" | sha256sum -c -
+          sudo mkdir -p /opt/binaryen
+          sudo tar -xzf "/tmp/${TARBALL}" -C /opt/binaryen --strip-components=1
+          sudo ln -sf /opt/binaryen/bin/wasm-opt /usr/local/bin/wasm-opt
+          rm -f "/tmp/${TARBALL}"
+          wasm-opt --version
+
+      - name: Install Trunk and wasm-bindgen-cli
+        uses: taiki-e/install-action@v2
+        with:
+          tool: trunk@${{ env.TRUNK_VERSION }},wasm-bindgen-cli@${{ env.WASM_BINDGEN_VERSION }}
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: release-wasm
+
+      - name: Build xlmage-web (Leptos CSR)
+        working-directory: crates/xlmage-web
+        env:
+          RUSTFLAGS: "--cfg=erase_components"
+        run: trunk build --release
+
+      - name: Build xlmage-hasher-wasm worker
+        run: |
+          cargo build --release --locked --target wasm32-unknown-unknown -p xlmage-hasher-wasm
+          mkdir -p crates/xlmage-web/dist/hasher
+          wasm-bindgen --target web --no-typescript \
+            --out-dir crates/xlmage-web/dist/hasher \
+            target/wasm32-unknown-unknown/release/xlmage_hasher_wasm.wasm
+          wasm-opt -Oz \
+            --enable-bulk-memory-opt \
+            --enable-nontrapping-float-to-int \
+            --enable-sign-ext \
+            --enable-mutable-globals \
+            crates/xlmage-web/dist/hasher/xlmage_hasher_wasm_bg.wasm \
+            -o crates/xlmage-web/dist/hasher/xlmage_hasher_wasm_bg.wasm
+          cp crates/xlmage-hasher-wasm/worker.js crates/xlmage-web/dist/hasher/worker.js
+
+      - name: Upload WASM dist artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: wasm-dist
+          path: crates/xlmage-web/dist
+          if-no-files-found: error
+
+  build-binaries:
+    name: Build binary (${{ matrix.target }})
+    needs: wasm
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-musl
+            os: ubuntu-latest
+          - target: aarch64-unknown-linux-musl
+            os: ubuntu-24.04-arm
+          - target: aarch64-apple-darwin
+            os: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download WASM dist artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: wasm-dist
+          path: crates/xlmage-web/dist
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+          targets: ${{ matrix.target }}
+
+      - name: Install musl C build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            ca-certificates \
+            clang \
+            cmake \
+            make \
+            musl-tools \
+            perl \
+            pkg-config
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: release-${{ matrix.target }}
+
+      - name: Build xlmage release binary
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          if [ "${RUNNER_OS}" = "Linux" ]; then
+            export CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=musl-gcc
+            export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=musl-gcc
+          fi
+          cargo build --release --locked --target "${TARGET}" -p xlmage-bin
+
+      - name: Package release archive
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            VERSION="${GITHUB_REF_NAME}"
+          else
+            VERSION="dev-${GITHUB_SHA::7}"
+          fi
+          PKG_NAME="xlmage-${VERSION}-${TARGET}"
+          mkdir -p "release-staging/${PKG_NAME}" "release-out"
+          cp "target/${TARGET}/release/xlmage" "release-staging/${PKG_NAME}/xlmage"
+          cp LICENSE README.md deploy/xlmage.toml.example "release-staging/${PKG_NAME}/"
+          tar -C release-staging -czf "release-out/${PKG_NAME}.tar.gz" "${PKG_NAME}"
+
+      - name: Upload binary archive artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: binary-${{ matrix.target }}
+          path: release-out/*.tar.gz
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: build-binaries
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download all binary archives
+        uses: actions/download-artifact@v4
+        with:
+          pattern: binary-*
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS
+        working-directory: release-assets
+        run: |
+          sha256sum *.tar.gz > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Create GitHub Release and upload assets
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            release-assets/*.tar.gz
+            release-assets/SHA256SUMS
+
+  docker:
+    name: Build & push multi-arch container image
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract Docker metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/${{ github.repository }}
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=raw,value=latest,enable=${{ startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-') }}
+            type=raw,value=minimal,enable=${{ startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-') }}
+            type=sha,enable=${{ github.event_name == 'workflow_dispatch' }}
+
+      - name: Build and push multi-arch image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: deploy/Dockerfile.minimal
+          platforms: linux/amd64,linux/arm64
+          push: ${{ startsWith(github.ref, 'refs/tags/v') }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
