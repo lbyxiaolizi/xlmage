@@ -1202,6 +1202,12 @@ th {
   display: none;
 }
 
+.btn.mobile-pw-btn {
+  display: none;
+  width: 100%;
+  margin-top: 10px;
+}
+
 .btn-group {
   display: inline-flex;
   align-items: center;
@@ -3169,6 +3175,14 @@ tbody tr:hover {
 
   .user-pill {
     display: none;
+  }
+
+  .btn.topbar-pw-btn {
+    display: none;
+  }
+
+  .btn.mobile-pw-btn {
+    display: inline-flex;
   }
 
   .grid-2,

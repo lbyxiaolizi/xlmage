@@ -4,7 +4,8 @@ use serde::{Serialize, de::DeserializeOwned};
 use xlmage_shared::{
     AlbumDto, AlbumImageModifyRequest, ApiErrorCode, ApiResponse, ApiTokenDto, AuditLogDto,
     AuthMeResponse, BatchAlbumIdsRequest, BatchImageIdsRequest, BatchOperationResponse,
-    BatchUpdateAlbumsRequest, BatchUpdateImagesRequest, CreateAlbumRequest, CreateApiTokenRequest, CreateRoleGroupRequest,
+    BatchUpdateAlbumsRequest, BatchUpdateImagesRequest, ChangePasswordRequest,
+    CreateAlbumRequest, CreateApiTokenRequest, CreateRoleGroupRequest,
     CreateShareLinkRequest, CreateStorageStrategyRequest, CreatedApiTokenResponse, ExportRequest,
     ExportResponse, GroupStrategyBindingDto, ImageDetailDto, ImageSort, ImageState,
     ImageSummaryDto, ImageVisibility, JobDto, JobState, JobType, LoginRequest, PageResponse,
@@ -182,6 +183,13 @@ pub async fn logout(csrf: &str) -> Result<serde_json::Value, ApiError> {
 
 pub async fn auth_me() -> Result<AuthMeResponse, ApiError> {
     get("/api/v1/auth/me").await
+}
+
+pub async fn change_password(
+    req: &ChangePasswordRequest,
+    csrf: &str,
+) -> Result<AuthMeResponse, ApiError> {
+    post("/api/v1/auth/password", req, Some(csrf)).await
 }
 
 pub async fn public_settings() -> Result<PublicSettingsDto, ApiError> {

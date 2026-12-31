@@ -4,13 +4,13 @@ use leptos::prelude::*;
 use leptos::task::spawn_local;
 use leptos_router::components::A;
 use leptos_router::hooks::{use_location, use_navigate};
-use xlmage_shared::{AlbumDto, ImageSummaryDto, UserRole};
+use xlmage_shared::{AlbumDto, ChangePasswordRequest, ImageSummaryDto, UserRole};
 
 use crate::api::{self, ImageListParams};
-use crate::i18n::{self, Locale, pick, t, use_i18n};
+use crate::i18n::{self, Locale, pick, pick_untracked, t, use_i18n};
 use crate::js;
 use crate::routes;
-use crate::state::{AuthState, ThemeMode, use_app_state};
+use crate::state::{AuthState, ThemeMode, ToastKind, use_app_state};
 use crate::util::bind_escape_close;
 
 #[component]
@@ -287,21 +287,252 @@ pub fn CommandPalette() -> impl IntoView {
     }
 }
 
+fn validate_password_change(current: &str, new_pw: &str, confirm_pw: &str) -> Option<(&'static str, &'static str)> {
+    if current.is_empty() {
+        return Some(("请输入当前密码", "Enter your current password"));
+    }
+    if !(8..=256).contains(&new_pw.len()) {
+        return Some(("新密码长度须为 8–256 字节", "New password must be 8–256 bytes"));
+    }
+    if new_pw != confirm_pw {
+        return Some(("两次输入的新密码不一致", "New passwords do not match"));
+    }
+    if new_pw == current {
+        return Some(("新密码不能与当前密码相同", "New password must differ from current password"));
+    }
+    None
+}
+
+#[component]
+fn ChangePasswordModal(open: RwSignal<bool>) -> impl IntoView {
+    let state = use_app_state();
+    let i18n = use_i18n();
+
+    let current_password = RwSignal::new(String::new());
+    let new_password = RwSignal::new(String::new());
+    let confirm_password = RwSignal::new(String::new());
+    let error_msg = RwSignal::new(Option::<String>::None);
+    let busy = RwSignal::new(false);
+
+    bind_escape_close(state, move || {
+        if open.try_get_untracked().unwrap_or(false) && !busy.try_get_untracked().unwrap_or(false) {
+            let _ = open.try_set(false);
+        }
+    });
+
+    Effect::new(move |_| {
+        let is_open = open.get();
+        current_password.set(String::new());
+        new_password.set(String::new());
+        confirm_password.set(String::new());
+        error_msg.set(None);
+        busy.set(false);
+        if is_open {
+            js::set_timeout_once(20, || js::focus_id("pw-current-input"));
+        }
+    });
+
+    let close_modal = move || {
+        if !busy.get_untracked() {
+            open.set(false);
+        }
+    };
+
+    let on_submit = move |ev: leptos::ev::SubmitEvent| {
+        ev.prevent_default();
+        if busy.get_untracked() {
+            return;
+        }
+        let current = current_password.get_untracked();
+        let new_pw = new_password.get_untracked();
+        let confirm_pw = confirm_password.get_untracked();
+        if let Some((zh, en)) = validate_password_change(&current, &new_pw, &confirm_pw) {
+            error_msg.set(Some(pick_untracked(zh, en).to_string()));
+            return;
+        }
+        let Some(csrf) = state.csrf_token() else {
+            state.clear_auth();
+            return;
+        };
+        busy.set(true);
+        error_msg.set(None);
+        let req = ChangePasswordRequest {
+            current_password: current,
+            new_password: new_pw,
+        };
+        spawn_local(async move {
+            let res = api::change_password(&req, &csrf).await;
+            let _ = busy.try_set(false);
+            match res {
+                Ok(new_me) => {
+                    state.set_authenticated(new_me);
+                    let _ = current_password.try_set(String::new());
+                    let _ = new_password.try_set(String::new());
+                    let _ = confirm_password.try_set(String::new());
+                    let _ = error_msg.try_set(None);
+                    let _ = open.try_set(false);
+                    state.toast(
+                        ToastKind::Success,
+                        pick_untracked(
+                            "密码已更新，其他会话已注销（现有 API Token 保持有效）",
+                            "Password updated; other sessions revoked (existing API tokens remain active)",
+                        ),
+                    );
+                }
+                Err(err) => {
+                    let is_wrong_current = err.status == 401
+                        && err.detail.to_ascii_lowercase().contains("current password");
+                    if is_wrong_current {
+                        let _ = error_msg.try_set(Some(
+                            pick_untracked("当前密码不正确", "Current password is incorrect")
+                                .to_string(),
+                        ));
+                    } else {
+                        if err.is_unauthorized() {
+                            state.clear_auth();
+                        }
+                        let _ = error_msg.try_set(Some(err.display_message()));
+                    }
+                }
+            }
+        });
+    };
+
+    view! {
+        <Show when=move || open.get()>
+            <div class="overlay" on:click=move |_| close_modal()>
+                <div
+                    class="modal"
+                    role="dialog"
+                    aria-modal="true"
+                    aria-label=move || pick("修改密码", "Change Password")
+                    on:click=move |ev| ev.stop_propagation()
+                >
+                    <div class="modal-header">
+                        <h2 class="modal-title">{move || pick("修改密码", "Change Password")}</h2>
+                        <button
+                            type="button"
+                            class="btn btn-sm btn-ghost"
+                            disabled=move || busy.get()
+                            on:click=move |_| close_modal()
+                        >
+                            "×"
+                        </button>
+                    </div>
+
+                    <div class="alert alert-info">
+                        {move || pick(
+                            "更新密码后，其他设备的登录会话将被立即注销；现有 API Token 保持有效。",
+                            "Other signed-in sessions will be revoked immediately; existing API tokens remain active.",
+                        )}
+                    </div>
+
+                    {move || error_msg.get().map(|msg| view! {
+                        <div class="alert alert-error" role="alert">{msg}</div>
+                    })}
+
+                    <form on:submit=on_submit>
+                        <div class="field">
+                            <label for="pw-current-input">{move || pick("当前密码", "Current password")}</label>
+                            <input
+                                id="pw-current-input"
+                                type="password"
+                                class="input"
+                                autocomplete="current-password"
+                                required=true
+                                disabled=move || busy.get()
+                                prop:value=move || current_password.get()
+                                on:input=move |ev| {
+                                    current_password.set(event_target_value(&ev));
+                                    if error_msg.get_untracked().is_some() {
+                                        error_msg.set(None);
+                                    }
+                                }
+                            />
+                        </div>
+                        <div class="field">
+                            <label for="pw-new-input">{move || pick("新密码 (8–256)", "New password (8–256)")}</label>
+                            <input
+                                id="pw-new-input"
+                                type="password"
+                                class="input"
+                                autocomplete="new-password"
+                                minlength="8"
+                                maxlength="256"
+                                required=true
+                                disabled=move || busy.get()
+                                prop:value=move || new_password.get()
+                                on:input=move |ev| {
+                                    new_password.set(event_target_value(&ev));
+                                    if error_msg.get_untracked().is_some() {
+                                        error_msg.set(None);
+                                    }
+                                }
+                            />
+                        </div>
+                        <div class="field">
+                            <label for="pw-confirm-input">{move || pick("确认新密码", "Confirm new password")}</label>
+                            <input
+                                id="pw-confirm-input"
+                                type="password"
+                                class="input"
+                                autocomplete="new-password"
+                                minlength="8"
+                                maxlength="256"
+                                required=true
+                                disabled=move || busy.get()
+                                prop:value=move || confirm_password.get()
+                                on:input=move |ev| {
+                                    confirm_password.set(event_target_value(&ev));
+                                    if error_msg.get_untracked().is_some() {
+                                        error_msg.set(None);
+                                    }
+                                }
+                            />
+                        </div>
+
+                        <div class="modal-footer">
+                            <button
+                                type="submit"
+                                class="btn btn-primary"
+                                disabled=move || busy.get()
+                            >
+                                {move || if busy.get() { pick("更新中…", "Updating…") } else { pick("更新密码", "Update password") }}
+                            </button>
+                            <button
+                                type="button"
+                                class="btn"
+                                disabled=move || busy.get()
+                                on:click=move |_| close_modal()
+                            >
+                                {move || t!(i18n, cancel)}
+                            </button>
+                        </div>
+                    </form>
+                </div>
+            </div>
+        </Show>
+    }
+}
+
 #[component]
 pub fn AppShell(children: ChildrenFn) -> impl IntoView {
     let state = use_app_state();
     let i18n = use_i18n();
     let location = use_location();
     let navigate = use_navigate();
+    let pw_modal_open = RwSignal::new(false);
 
     // Redirect unauthenticated or uninitialized users cleanly.
     Effect::new(move |_| {
         let path = location.pathname.get();
         match state.auth.get() {
             AuthState::NeedsSetup(_) if path != routes::ADMIN_SETUP => {
+                pw_modal_open.set(false);
                 navigate(routes::ADMIN_SETUP, routes::nav_opts_replace());
             }
             AuthState::Unauthenticated if path != routes::ADMIN_LOGIN && path != routes::ADMIN_SETUP => {
+                pw_modal_open.set(false);
                 navigate(routes::ADMIN_LOGIN, routes::nav_opts_replace());
             }
             _ => {}
@@ -402,6 +633,16 @@ pub fn AppShell(children: ChildrenFn) -> impl IntoView {
                                         {move || pick("↗ 返回前台首页", "↗ Public portal")}
                                     </A>
                                 </div>
+                                <button
+                                    type="button"
+                                    class="btn btn-sm mobile-pw-btn"
+                                    on:click=move |_| {
+                                        state.mobile_nav_open.set(false);
+                                        pw_modal_open.set(true);
+                                    }
+                                >
+                                    {move || pick("修改密码", "Password")}
+                                </button>
                                 <div class="mt-2">
                                     {move || {
                                         let ver = state
@@ -444,6 +685,13 @@ pub fn AppShell(children: ChildrenFn) -> impl IntoView {
                                 </div>
                                 <button
                                     type="button"
+                                    class="btn btn-sm topbar-pw-btn"
+                                    on:click=move |_| pw_modal_open.set(true)
+                                >
+                                    {move || pick("修改密码", "Password")}
+                                </button>
+                                <button
+                                    type="button"
                                     class="btn btn-sm"
                                     on:click=move |_| state.logout()
                                 >
@@ -455,6 +703,7 @@ pub fn AppShell(children: ChildrenFn) -> impl IntoView {
                             </main>
                         </div>
                         <CommandPalette />
+                        <ChangePasswordModal open=pw_modal_open />
                     </div>
                 }.into_any()
             }
