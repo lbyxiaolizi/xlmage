@@ -528,6 +528,41 @@ pub enum DeleteImageOutcome {
     NotFoundOrInvalidState,
 }
 
+/// Active-cohort storage breakdown per storage strategy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StrategyStats {
+    pub strategy_id: i64,
+    pub strategy_name: String,
+    pub driver: StorageDriver,
+    pub image_count: i64,
+    pub unique_objects: i64,
+    pub logical_bytes: i64,
+    pub physical_bytes: i64,
+}
+
+/// Active-cohort storage breakdown per MIME type.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MimeStats {
+    pub mime: String,
+    pub image_count: i64,
+    pub logical_bytes: i64,
+    pub physical_bytes: i64,
+}
+
+/// Aggregated image counts and active-cohort deduplication storage metrics.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StorageStatsOverview {
+    pub total_images: i64,
+    pub active_images: i64,
+    pub deleted_images: i64,
+    pub expired_images: i64,
+    pub unique_objects: i64,
+    pub logical_bytes: i64,
+    pub physical_bytes: i64,
+    pub by_strategy: Vec<StrategyStats>,
+    pub by_mime: Vec<MimeStats>,
+}
+
 // ---------------------------------------------------------------------------
 // 11. album_images
 // ---------------------------------------------------------------------------

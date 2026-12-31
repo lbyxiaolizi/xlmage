@@ -8,13 +8,14 @@ use sqlx::{QueryBuilder, Row, Sqlite, SqlitePool};
 use xlmage_core::CoreError;
 use xlmage_core::model::{
     Album, AlbumImage, DeleteImageOutcome, ImageFilter, ImageRecord, ImageWithObject, Job,
-    JobPayload, NewAlbum, NewImageRecord, NewJob, NewShareLink, NewStorageObject, OwnerScope, Page,
-    Pagination, ShareLink, StorageObject, UpdateAlbum, UpdateImageRecord,
+    JobPayload, MimeStats, NewAlbum, NewImageRecord, NewJob, NewShareLink, NewStorageObject,
+    OwnerScope, Page, Pagination, ShareLink, StorageObject, StorageStatsOverview, StrategyStats,
+    UpdateAlbum, UpdateImageRecord,
 };
 use xlmage_core::repo::{AlbumRepo, ImageRepo, ShareLinkRepo};
 use xlmage_shared::{
     AlbumVisibility, ImageSort, ImageState, ImageVisibility, JobType, ShareTargetType, ShortId,
-    StorageObjectState, TimestampMs,
+    StorageDriver, StorageObjectState, TimestampMs,
 };
 
 const SQLITE_IN_BATCH_SIZE: usize = 500;
@@ -1226,6 +1227,145 @@ impl ImageRepo for SqliteImageRepo {
         .fetch_all(&self.read_pool)
         .await
         .map_err(map_sqlx_error)
+    }
+
+    async fn get_storage_stats(
+        &self,
+        owner_scope: OwnerScope,
+    ) -> Result<StorageStatsOverview, CoreError> {
+        let counts_row = sqlx::query(
+            "SELECT
+                COUNT(*) AS total_images,
+                COALESCE(SUM(CASE WHEN state = 'active' THEN 1 ELSE 0 END), 0) AS active_images,
+                COALESCE(SUM(CASE WHEN state = 'deleted' THEN 1 ELSE 0 END), 0) AS deleted_images,
+                COALESCE(SUM(CASE WHEN state = 'expired' THEN 1 ELSE 0 END), 0) AS expired_images
+            FROM images
+            WHERE (?1 IS NULL OR owner_id = ?1)",
+        )
+        .bind(owner_scope)
+        .fetch_one(&self.read_pool)
+        .await
+        .map_err(map_sqlx_error)?;
+
+        let total_images: i64 = counts_row.try_get("total_images").map_err(map_sqlx_error)?;
+        let active_images: i64 = counts_row.try_get("active_images").map_err(map_sqlx_error)?;
+        let deleted_images: i64 = counts_row
+            .try_get("deleted_images")
+            .map_err(map_sqlx_error)?;
+        let expired_images: i64 = counts_row
+            .try_get("expired_images")
+            .map_err(map_sqlx_error)?;
+
+        let totals_row = sqlx::query(
+            "SELECT
+                COALESCE(SUM(o.size_bytes), 0) AS logical_bytes,
+                COALESCE((
+                    SELECT SUM(so.size_bytes) FROM storage_objects so
+                    WHERE so.id IN (
+                        SELECT DISTINCT i2.object_id FROM images i2
+                        WHERE i2.state = 'active' AND (?1 IS NULL OR i2.owner_id = ?1)
+                    )
+                ), 0) AS physical_bytes,
+                COUNT(DISTINCT i.object_id) AS unique_objects
+            FROM images i
+            INNER JOIN storage_objects o ON o.id = i.object_id
+            WHERE i.state = 'active' AND (?1 IS NULL OR i.owner_id = ?1)",
+        )
+        .bind(owner_scope)
+        .fetch_one(&self.read_pool)
+        .await
+        .map_err(map_sqlx_error)?;
+
+        let logical_bytes: i64 = totals_row.try_get("logical_bytes").map_err(map_sqlx_error)?;
+        let physical_bytes: i64 = totals_row
+            .try_get("physical_bytes")
+            .map_err(map_sqlx_error)?;
+        let unique_objects: i64 = totals_row
+            .try_get("unique_objects")
+            .map_err(map_sqlx_error)?;
+
+        let strategy_rows = sqlx::query(
+            "WITH active_imgs AS (
+                SELECT i.object_id, o.strategy_id, o.size_bytes
+                FROM images i INNER JOIN storage_objects o ON o.id = i.object_id
+                WHERE i.state = 'active' AND (?1 IS NULL OR i.owner_id = ?1)
+            ), distinct_objs AS (
+                SELECT DISTINCT object_id, strategy_id, size_bytes FROM active_imgs
+            )
+            SELECT
+                s.id AS strategy_id, s.name AS strategy_name, s.driver AS driver,
+                COUNT(a.object_id) AS image_count,
+                (SELECT COUNT(*) FROM distinct_objs d WHERE d.strategy_id = s.id) AS unique_objects,
+                COALESCE(SUM(a.size_bytes), 0) AS logical_bytes,
+                COALESCE((SELECT SUM(d.size_bytes) FROM distinct_objs d WHERE d.strategy_id = s.id), 0) AS physical_bytes
+            FROM storage_strategies s
+            LEFT JOIN active_imgs a ON a.strategy_id = s.id
+            GROUP BY s.id, s.name, s.driver
+            ORDER BY logical_bytes DESC, s.id ASC",
+        )
+        .bind(owner_scope)
+        .fetch_all(&self.read_pool)
+        .await
+        .map_err(map_sqlx_error)?;
+
+        let mut by_strategy = Vec::with_capacity(strategy_rows.len());
+        for row in strategy_rows {
+            let driver_raw: String = row.try_get("driver").map_err(map_sqlx_error)?;
+            by_strategy.push(StrategyStats {
+                strategy_id: row.try_get("strategy_id").map_err(map_sqlx_error)?,
+                strategy_name: row.try_get("strategy_name").map_err(map_sqlx_error)?,
+                driver: parse_enum::<StorageDriver>("storage_strategies.driver", &driver_raw)?,
+                image_count: row.try_get("image_count").map_err(map_sqlx_error)?,
+                unique_objects: row.try_get("unique_objects").map_err(map_sqlx_error)?,
+                logical_bytes: row.try_get("logical_bytes").map_err(map_sqlx_error)?,
+                physical_bytes: row.try_get("physical_bytes").map_err(map_sqlx_error)?,
+            });
+        }
+
+        let mime_rows = sqlx::query(
+            "WITH active_imgs AS (
+                SELECT i.object_id, o.mime, o.size_bytes
+                FROM images i INNER JOIN storage_objects o ON o.id = i.object_id
+                WHERE i.state = 'active' AND (?1 IS NULL OR i.owner_id = ?1)
+            ), distinct_objs AS (
+                SELECT DISTINCT object_id, mime, size_bytes FROM active_imgs
+            )
+            SELECT
+                a.mime,
+                COUNT(*) AS image_count,
+                COALESCE(SUM(a.size_bytes), 0) AS logical_bytes,
+                COALESCE((SELECT SUM(d.size_bytes) FROM distinct_objs d WHERE d.mime = a.mime), 0) AS physical_bytes
+            FROM active_imgs a
+            GROUP BY a.mime
+            ORDER BY logical_bytes DESC, a.mime ASC
+            LIMIT 20",
+        )
+        .bind(owner_scope)
+        .fetch_all(&self.read_pool)
+        .await
+        .map_err(map_sqlx_error)?;
+
+        let mut by_mime = Vec::with_capacity(mime_rows.len());
+        for row in mime_rows {
+            by_mime.push(MimeStats {
+                mime: row.try_get("mime").map_err(map_sqlx_error)?,
+                image_count: row.try_get("image_count").map_err(map_sqlx_error)?,
+                logical_bytes: row.try_get("logical_bytes").map_err(map_sqlx_error)?,
+                physical_bytes: row.try_get("physical_bytes").map_err(map_sqlx_error)?,
+            });
+        }
+
+        Ok(StorageStatsOverview {
+            total_images,
+            active_images,
+            deleted_images,
+            expired_images,
+            unique_objects,
+            logical_bytes,
+            physical_bytes,
+            by_strategy,
+            by_mime,
+        })
     }
 }
 

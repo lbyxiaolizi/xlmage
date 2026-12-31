@@ -7,6 +7,7 @@ pub mod exports;
 pub mod images;
 pub mod public;
 pub mod shares;
+pub mod stats;
 
 use axum::Router;
 use axum::routing::{delete, get, post, put};
@@ -116,6 +117,8 @@ pub fn build_api_router() -> Router<AppState> {
             get(shares::list_shares).post(shares::create_share),
         )
         .route("/api/v1/shares/{code}", delete(shares::revoke_share))
+        // Analytics overview
+        .route("/api/v1/stats/overview", get(stats::stats_overview))
         // Client config exports
         .route(
             "/api/v1/exports/{target}",

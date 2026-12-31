@@ -202,6 +202,10 @@ fn doc_create_share() {}
 #[allow(dead_code)]
 fn doc_revoke_share() {}
 
+#[utoipa::path(get, path = "/api/v1/stats/overview", tag = "stats", params(("scope" = Option<String>, Query, description = "me | global (admin only)")), responses((status = 200, description = "Active-cohort storage and deduplication analytics"), (status = 400, description = "Invalid scope", body = ProblemDetailsSchema), (status = 403, description = "Non-admin requesting global scope", body = ProblemDetailsSchema)))]
+#[allow(dead_code)]
+fn doc_stats_overview() {}
+
 #[utoipa::path(get, path = "/api/v1/exports/{target}", tag = "exports", params(("target" = String, Path, description = "sharex | picgo | upic")), responses((status = 200, description = "Client config with placeholder token")))]
 #[allow(dead_code)]
 fn doc_get_export() {}
@@ -283,6 +287,7 @@ fn doc_admin_settings() {}
         doc_list_shares,
         doc_create_share,
         doc_revoke_share,
+        doc_stats_overview,
         doc_get_export,
         doc_post_export,
         doc_oembed,

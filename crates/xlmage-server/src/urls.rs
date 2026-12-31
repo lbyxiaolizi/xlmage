@@ -6,13 +6,13 @@ use axum::response::Response;
 use xlmage_core::security::join_public_url;
 use xlmage_core::{
     Album, ApiToken, AuditLog, CoreError, ImageVariant, ImageWithObject, Job, RoleGroup, ShareLink,
-    StorageStrategy, User, now_utc_ms,
+    StorageStatsOverview, StorageStrategy, User, now_utc_ms,
 };
 use xlmage_shared::{
     AlbumDto, ApiTokenDto, AuditLogDto, GroupStrategyBindingDto, ImageDetailDto, ImageLinksDto,
-    ImageState, ImageSummaryDto, ImageVariantDto, ImageVisibility, JobDto, PublicImageDto,
-    RoleGroupDto, ShareLinkDto, ShortId, StorageStrategyDto, UserDto, format_timestamp_rfc3339,
-    is_svg_mime,
+    ImageState, ImageSummaryDto, ImageVariantDto, ImageVisibility, JobDto, MimeStatsDto,
+    PublicImageDto, RoleGroupDto, ShareLinkDto, ShortId, StorageStatsOverviewDto,
+    StorageStrategyDto, StrategyStatsDto, UserDto, format_timestamp_rfc3339, is_svg_mime,
 };
 
 use crate::auth::AuthContext;
@@ -484,5 +484,52 @@ pub fn to_audit_log_dto(entry: &AuditLog) -> AuditLogDto {
         client_ip: entry.client_ip.clone(),
         details: entry.details_json.clone(),
         created_at: format_timestamp_rfc3339(entry.created_at),
+    }
+}
+
+pub fn to_storage_stats_dto(scope: &str, stats: &StorageStatsOverview) -> StorageStatsOverviewDto {
+    let logical_bytes = stats.logical_bytes.max(0) as u64;
+    let physical_bytes = stats.physical_bytes.max(0) as u64;
+    let dedup_savings_bytes = logical_bytes.saturating_sub(physical_bytes);
+    let dedup_ratio_pct = if logical_bytes == 0 {
+        0.0
+    } else {
+        ((dedup_savings_bytes as f64 / logical_bytes as f64) * 10_000.0).round() / 100.0
+    };
+
+    StorageStatsOverviewDto {
+        scope: scope.to_string(),
+        total_images: stats.total_images.max(0) as u64,
+        active_images: stats.active_images.max(0) as u64,
+        deleted_images: stats.deleted_images.max(0) as u64,
+        expired_images: stats.expired_images.max(0) as u64,
+        unique_objects: stats.unique_objects.max(0) as u64,
+        logical_bytes,
+        physical_bytes,
+        dedup_savings_bytes,
+        dedup_ratio_pct,
+        by_strategy: stats
+            .by_strategy
+            .iter()
+            .map(|s| StrategyStatsDto {
+                strategy_id: s.strategy_id,
+                strategy_name: s.strategy_name.clone(),
+                driver: s.driver,
+                image_count: s.image_count.max(0) as u64,
+                unique_objects: s.unique_objects.max(0) as u64,
+                logical_bytes: s.logical_bytes.max(0) as u64,
+                physical_bytes: s.physical_bytes.max(0) as u64,
+            })
+            .collect(),
+        by_mime: stats
+            .by_mime
+            .iter()
+            .map(|m| MimeStatsDto {
+                mime: m.mime.clone(),
+                image_count: m.image_count.max(0) as u64,
+                logical_bytes: m.logical_bytes.max(0) as u64,
+                physical_bytes: m.physical_bytes.max(0) as u64,
+            })
+            .collect(),
     }
 }

@@ -1379,4 +1379,140 @@ pub async fn run_full_contract_suite(db: Arc<dyn Database>) {
     assert_eq!(db.settings().list_all().await.unwrap().len(), 1);
     assert!(db.settings().delete("site.name").await.unwrap());
     assert!(!db.settings().delete("site.name").await.unwrap());
+
+    // 8. Storage & deduplication analytics overview (active cohort + tenant isolation)
+    let stats_user_a = db
+        .users()
+        .create(NewUser {
+            username: "stats_alice".to_string(),
+            email: "stats_alice@example.com".to_string(),
+            password_hash: "$argon2id$hash".to_string(),
+            role: UserRole::User,
+            group_id: DEFAULT_USER_GROUP_ID,
+            status: UserStatus::Active,
+            now_ms: base_now,
+        })
+        .await
+        .unwrap();
+    let stats_user_b = db
+        .users()
+        .create(NewUser {
+            username: "stats_bob".to_string(),
+            email: "stats_bob@example.com".to_string(),
+            password_hash: "$argon2id$hash".to_string(),
+            role: UserRole::User,
+            group_id: DEFAULT_USER_GROUP_ID,
+            status: UserStatus::Active,
+            now_ms: base_now,
+        })
+        .await
+        .unwrap();
+    let stats_strat = db
+        .storage_strategies()
+        .create(make_strategy_input("stats-local", false, true, base_now))
+        .await
+        .unwrap();
+    let (s_obj_a, _, _) = db
+        .images()
+        .create_with_new_object(
+            NewStorageObject {
+                owner_id: Some(stats_user_a.id),
+                strategy_id: stats_strat.id,
+                object_key: "stats/a-shared.png".to_string(),
+                blake3: make_hex(0xa1),
+                sha256: make_hex(0xa2),
+                size_bytes: 1200,
+                mime: "image/png".to_string(),
+                width: Some(10),
+                height: Some(10),
+                is_animated: false,
+                now_ms: base_now,
+            },
+            make_image_input(
+                0,
+                Some(stats_user_a.id),
+                "shared1.png",
+                ImageVisibility::Public,
+                None,
+                base_now,
+            ),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    db.images()
+        .create_deduplicated_image(
+            s_obj_a.id,
+            make_image_input(
+                s_obj_a.id,
+                Some(stats_user_a.id),
+                "shared2.png",
+                ImageVisibility::Private,
+                None,
+                base_now,
+            ),
+            None,
+            base_now,
+        )
+        .await
+        .unwrap()
+        .expect("dedup image created");
+    db.images()
+        .create_with_new_object(
+            NewStorageObject {
+                owner_id: Some(stats_user_b.id),
+                strategy_id: stats_strat.id,
+                object_key: "stats/b-only.webp".to_string(),
+                blake3: make_hex(0xb1),
+                sha256: make_hex(0xb2),
+                size_bytes: 800,
+                mime: "image/webp".to_string(),
+                width: Some(10),
+                height: Some(10),
+                is_animated: false,
+                now_ms: base_now,
+            },
+            make_image_input(
+                0,
+                Some(stats_user_b.id),
+                "b.webp",
+                ImageVisibility::Public,
+                None,
+                base_now,
+            ),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+
+    let alice_stats = db.images().get_storage_stats(Some(stats_user_a.id)).await.unwrap();
+    assert_eq!(alice_stats.total_images, 2);
+    assert_eq!(alice_stats.active_images, 2);
+    assert_eq!(alice_stats.unique_objects, 1);
+    assert_eq!(alice_stats.logical_bytes, 2400);
+    assert_eq!(alice_stats.physical_bytes, 1200);
+    assert!(alice_stats.logical_bytes >= alice_stats.physical_bytes);
+    assert_eq!(alice_stats.by_mime.len(), 1);
+    assert_eq!(alice_stats.by_mime[0].mime, "image/png");
+    let strat_row = alice_stats
+        .by_strategy
+        .iter()
+        .find(|s| s.strategy_id == stats_strat.id)
+        .expect("strategy row present");
+    assert_eq!(strat_row.image_count, 2);
+    assert_eq!(strat_row.unique_objects, 1);
+    assert_eq!(strat_row.logical_bytes, 2400);
+    assert_eq!(strat_row.physical_bytes, 1200);
+
+    let global_stats = db.images().get_storage_stats(None).await.unwrap();
+    assert!(global_stats.active_images >= 3);
+    assert!(global_stats.logical_bytes >= global_stats.physical_bytes);
+    assert!(
+        global_stats
+            .by_mime
+            .iter()
+            .any(|m| m.mime == "image/webp" && m.physical_bytes >= 800)
+    );
 }

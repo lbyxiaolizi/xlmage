@@ -23,11 +23,11 @@ pub use dto::{
     CreateShareLinkRequest, CreateStorageStrategyRequest, CreatedApiTokenResponse, CurrentUserDto,
     ExpiryUpdate, ExportRequest, ExportResponse, ExportTarget, GroupStrategyBindingDto,
     HealthResponse, ImageDetailDto, ImageLinksDto, ImageSort, ImageSummaryDto, ImageVariantDto,
-    JobDto, ListImagesQuery, LoginRequest, MAX_BATCH_IDS, OEmbedResponse, PageQuery, PageResponse,
-    PresignUploadRequest, PresignUploadResponse, PublicImageDto,
-    PublicSettingsDto, RegisterRequest, RoleGroupDto, SettingDto,
-    SetupInitializeRequest, SetupInitializeResponse, SetupStatusResponse, ShareLinkDto,
-    StorageStrategyDto, StrategyTestResult, SystemSettings, UnlockShareRequest, UpdateAlbumRequest,
+    JobDto, ListImagesQuery, LoginRequest, MAX_BATCH_IDS, MimeStatsDto, OEmbedResponse, PageQuery,
+    PageResponse, PresignUploadRequest, PresignUploadResponse, PublicImageDto, PublicSettingsDto,
+    RegisterRequest, RoleGroupDto, SettingDto, SetupInitializeRequest, SetupInitializeResponse,
+    SetupStatusResponse, ShareLinkDto, StorageStatsOverviewDto, StorageStrategyDto,
+    StrategyStatsDto, StrategyTestResult, SystemSettings, UnlockShareRequest, UpdateAlbumRequest,
     UpdateImageRequest, UpdateRoleGroupRequest, UpdateSettingRequest, UpdateStorageStrategyRequest,
     UpdateUserRequest, UploadDataDto, UploadFromUrlRequest, UploadInstantRequest,
     UploadPrecheckRequest, UploadPrecheckResponse, UserDto,
@@ -354,5 +354,39 @@ mod tests {
         let json = serde_json::to_string(&req).unwrap();
         let back: ChangePasswordRequest = serde_json::from_str(&json).unwrap();
         assert_eq!(back, req);
+    }
+
+    #[test]
+    fn storage_stats_overview_dto_roundtrip() {
+        let dto = StorageStatsOverviewDto {
+            scope: "global".to_string(),
+            total_images: 12,
+            active_images: 10,
+            deleted_images: 1,
+            expired_images: 1,
+            unique_objects: 7,
+            logical_bytes: 1000,
+            physical_bytes: 750,
+            dedup_savings_bytes: 250,
+            dedup_ratio_pct: 25.0,
+            by_strategy: vec![StrategyStatsDto {
+                strategy_id: 1,
+                strategy_name: "Local".to_string(),
+                driver: StorageDriver::Local,
+                image_count: 10,
+                unique_objects: 7,
+                logical_bytes: 1000,
+                physical_bytes: 750,
+            }],
+            by_mime: vec![MimeStatsDto {
+                mime: "image/png".to_string(),
+                image_count: 10,
+                logical_bytes: 1000,
+                physical_bytes: 750,
+            }],
+        };
+        let json = serde_json::to_string(&dto).unwrap();
+        let back: StorageStatsOverviewDto = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, dto);
     }
 }

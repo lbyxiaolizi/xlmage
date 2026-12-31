@@ -17,8 +17,9 @@ use crate::model::{
     GroupStrategy, ImageFilter, ImageRecord, ImageVariant, ImageWithObject, Job, JobFailureOutcome,
     NewAlbum, NewApiToken, NewAuditLog, NewImageRecord, NewImageVariant, NewJob, NewRoleGroup,
     NewSession, NewShareLink, NewStorageObject, NewStorageStrategy, NewUser, OwnerScope, Page,
-    Pagination, RoleGroup, Session, Setting, ShareLink, StorageObject, StorageStrategy,
-    UpdateAlbum, UpdateImageRecord, UpdateRoleGroup, UpdateStorageStrategy, UpdateUser, User,
+    Pagination, RoleGroup, Session, Setting, ShareLink, StorageObject, StorageStatsOverview,
+    StorageStrategy, UpdateAlbum, UpdateImageRecord, UpdateRoleGroup, UpdateStorageStrategy,
+    UpdateUser, User,
 };
 
 /// Default base retry delay for failed jobs (`5s * 2^attempts`, capped at `1h`).
@@ -309,6 +310,11 @@ pub trait ImageRepo: Send + Sync {
     ) -> Result<Vec<i64>, CoreError>;
     /// Lists expired image IDs awaiting object reference release.
     async fn list_expired_for_cleanup(&self, limit: i64) -> Result<Vec<i64>, CoreError>;
+    /// Computes image state counts and active-cohort deduplication storage analytics.
+    async fn get_storage_stats(
+        &self,
+        owner_scope: OwnerScope,
+    ) -> Result<StorageStatsOverview, CoreError>;
 }
 
 #[async_trait]

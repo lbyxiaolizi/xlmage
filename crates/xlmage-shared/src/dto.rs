@@ -874,6 +874,44 @@ pub struct PublicSettingsDto {
     pub version: String,
 }
 
+/// Per-strategy storage and deduplication breakdown (`GET /api/v1/stats/overview`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StrategyStatsDto {
+    pub strategy_id: i64,
+    pub strategy_name: String,
+    pub driver: StorageDriver,
+    pub image_count: u64,
+    pub unique_objects: u64,
+    pub logical_bytes: u64,
+    pub physical_bytes: u64,
+}
+
+/// Per-MIME storage and deduplication breakdown (`GET /api/v1/stats/overview`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MimeStatsDto {
+    pub mime: String,
+    pub image_count: u64,
+    pub logical_bytes: u64,
+    pub physical_bytes: u64,
+}
+
+/// Storage and deduplication analytics overview (`GET /api/v1/stats/overview`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StorageStatsOverviewDto {
+    pub scope: String,
+    pub total_images: u64,
+    pub active_images: u64,
+    pub deleted_images: u64,
+    pub expired_images: u64,
+    pub unique_objects: u64,
+    pub logical_bytes: u64,
+    pub physical_bytes: u64,
+    pub dedup_savings_bytes: u64,
+    pub dedup_ratio_pct: f64,
+    pub by_strategy: Vec<StrategyStatsDto>,
+    pub by_mime: Vec<MimeStatsDto>,
+}
+
 /// oEmbed 1.0 photo response payload (`GET /oembed?url=...`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OEmbedResponse {

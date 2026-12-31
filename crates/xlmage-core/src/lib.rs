@@ -29,11 +29,11 @@ pub use media::{
 pub use model::{
     Album, AlbumImage, ApiToken, AuditLog, AuditLogFilter, DecrementRefOutcome, DeleteImageOutcome,
     GroupStrategy, ImageFilter, ImageRecord, ImageVariant, ImageWithObject, Job, JobFailureOutcome,
-    JobPayload, NewAlbum, NewApiToken, NewAuditLog, NewImageRecord, NewImageVariant, NewJob,
-    NewRoleGroup, NewSession, NewShareLink, NewStorageObject, NewStorageStrategy, NewUser,
+    JobPayload, MimeStats, NewAlbum, NewApiToken, NewAuditLog, NewImageRecord, NewImageVariant,
+    NewJob, NewRoleGroup, NewSession, NewShareLink, NewStorageObject, NewStorageStrategy, NewUser,
     OwnerScope, Page, Pagination, RoleGroup, Session, Setting, ShareLink, StorageObject,
-    StorageStrategy, UpdateAlbum, UpdateImageRecord, UpdateRoleGroup, UpdateStorageStrategy,
-    UpdateUser, User,
+    StorageStatsOverview, StorageStrategy, StrategyStats, UpdateAlbum, UpdateImageRecord,
+    UpdateRoleGroup, UpdateStorageStrategy, UpdateUser, User,
 };
 pub use moderation::{ModerationInput, ModerationProvider, ModerationVerdict, NoopModerationProvider};
 pub use rate_limit::{
