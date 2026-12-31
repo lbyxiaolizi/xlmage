@@ -30,6 +30,7 @@ pub fn build_api_router() -> Router<AppState> {
         .route("/api/v1/auth/login", post(auth_api::login))
         .route("/api/v1/auth/register", post(auth_api::register))
         .route("/api/v1/auth/logout", post(auth_api::logout))
+        .route("/api/v1/auth/password", post(auth_api::change_password))
         .route("/api/v1/auth/me", get(auth_api::auth_me))
         .route("/api/v1/settings/public", get(auth_api::public_settings))
         // Public gallery & placeholder client config exports

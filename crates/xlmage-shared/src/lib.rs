@@ -17,7 +17,8 @@ pub use config::{
 pub use dto::{
     AlbumDto, AlbumImageModifyRequest, ApiResponse, ApiTokenDto, AuditLogDto, AuthMeResponse,
     BatchAlbumIdsRequest, BatchImageIdsRequest, BatchOperationResponse, BatchUpdateAlbumsRequest,
-    BatchUpdateImagesRequest, CompletePresignUploadRequest, CreateAlbumRequest,
+    BatchUpdateImagesRequest, ChangePasswordRequest, CompletePresignUploadRequest,
+    CreateAlbumRequest,
     CreateApiTokenRequest, CreateRoleGroupRequest,
     CreateShareLinkRequest, CreateStorageStrategyRequest, CreatedApiTokenResponse, CurrentUserDto,
     ExpiryUpdate, ExportRequest, ExportResponse, ExportTarget, GroupStrategyBindingDto,
@@ -337,5 +338,21 @@ mod tests {
         let cjson = serde_json::to_string(&complete).unwrap();
         let cback: CompletePresignUploadRequest = serde_json::from_str(&cjson).unwrap();
         assert_eq!(cback, complete);
+    }
+
+    #[test]
+    fn change_password_request_roundtrip_and_redacts_debug() {
+        let req = ChangePasswordRequest {
+            current_password: "old-secret-password".to_string(),
+            new_password: "new-secret-password".to_string(),
+        };
+        let dbg = format!("{req:?}");
+        assert!(!dbg.contains("old-secret-password"));
+        assert!(!dbg.contains("new-secret-password"));
+        assert!(dbg.contains("[REDACTED]"));
+
+        let json = serde_json::to_string(&req).unwrap();
+        let back: ChangePasswordRequest = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, req);
     }
 }

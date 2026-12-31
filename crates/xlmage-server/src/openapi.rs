@@ -94,6 +94,10 @@ fn doc_public_export() {}
 #[allow(dead_code)]
 fn doc_logout() {}
 
+#[utoipa::path(post, path = "/api/v1/auth/password", tag = "auth", responses((status = 200, description = "Password updated and session rotated"), (status = 400, description = "Invalid new password", body = ProblemDetailsSchema), (status = 401, description = "Incorrect current password or unauthenticated", body = ProblemDetailsSchema), (status = 403, description = "Session auth + CSRF required", body = ProblemDetailsSchema)))]
+#[allow(dead_code)]
+fn doc_change_password() {}
+
 #[utoipa::path(get, path = "/api/v1/auth/me", tag = "auth", responses((status = 200, description = "Current session user and CSRF token")))]
 #[allow(dead_code)]
 fn doc_auth_me() {}
@@ -250,6 +254,7 @@ fn doc_admin_settings() {}
         doc_login,
         doc_register,
         doc_logout,
+        doc_change_password,
         doc_auth_me,
         doc_public_settings,
         doc_public_images,

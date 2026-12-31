@@ -13,11 +13,11 @@ use xlmage_core::{
     RateLimitQuota, RoleGroup, StorageRegistry, User, now_utc_ms,
 };
 use xlmage_shared::{
-    ApiResponse, AuthMeResponse, CreateApiTokenRequest, CreatedApiTokenResponse, CurrentUserDto,
-    DEFAULT_USER_GROUP_ID, HealthResponse, KeyTemplate, LocalStorageConfig, LoginRequest,
-    Permission, PublicSettingsDto, RegisterRequest, SetupInitializeRequest,
-    SetupInitializeResponse, SetupStatusResponse, StorageDriver, StorageDriverConfig, UserRole,
-    UserStatus, is_svg_mime,
+    ApiResponse, AuthMeResponse, ChangePasswordRequest, CreateApiTokenRequest,
+    CreatedApiTokenResponse, CurrentUserDto, DEFAULT_USER_GROUP_ID, HealthResponse, KeyTemplate,
+    LocalStorageConfig, LoginRequest, Permission, PublicSettingsDto, RegisterRequest,
+    SetupInitializeRequest, SetupInitializeResponse, SetupStatusResponse, StorageDriver,
+    StorageDriverConfig, UserRole, UserStatus, is_svg_mime,
 };
 
 use crate::auth::{
@@ -600,6 +600,111 @@ async fn issue_session_response(
         axum::http::HeaderValue::from_static("private, no-store"),
     );
     resp
+}
+
+/// `POST /api/v1/auth/password` — self-service password change requiring session auth + CSRF.
+/// Revokes all existing sessions, invalidates cached auth, and rotates into a fresh session.
+pub async fn change_password(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    ext: axum::http::Extensions,
+    Json(req): Json<ChangePasswordRequest>,
+) -> Response {
+    let trace_id = trace_id_from_ext(&ext);
+    let instance = "/api/v1/auth/password";
+    let client_ip = ext
+        .get::<ClientIp>()
+        .map(|c| c.0.to_string())
+        .unwrap_or_else(|| "unknown".to_string());
+
+    let auth = match require_auth(&state, &headers, instance, &trace_id).await {
+        Ok(a) => a,
+        Err(err) => return err.into_response(),
+    };
+    if let Err(err) = auth.verify_csrf_if_session(&headers) {
+        return AppError::from_core(err, instance, trace_id).into_response();
+    }
+    if matches!(auth.method, AuthMethod::ApiToken { .. }) {
+        return AppError::from_core(
+            CoreError::Forbidden("session authentication required to change password".to_string()),
+            instance,
+            trace_id,
+        )
+        .into_response();
+    }
+
+    let new_len = req.new_password.len();
+    if !(8..=256).contains(&new_len) {
+        return AppError::from_core(
+            CoreError::InvalidRequest("new_password must be 8..=256 bytes".to_string()),
+            instance,
+            trace_id,
+        )
+        .into_response();
+    }
+    if req.new_password == req.current_password {
+        return AppError::from_core(
+            CoreError::InvalidRequest(
+                "new_password must differ from current_password".to_string(),
+            ),
+            instance,
+            trace_id,
+        )
+        .into_response();
+    }
+    if req.current_password.is_empty() {
+        return AppError::from_core(
+            CoreError::Unauthorized("current password is incorrect".to_string()),
+            instance,
+            trace_id,
+        )
+        .into_response();
+    }
+
+    let cur = req.current_password;
+    let phc = auth.user.password_hash.clone();
+    let ok = match state.run_argon2(move || verify_password(&cur, &phc)).await {
+        Ok(v) => v,
+        Err(err) => return AppError::from_core(err, instance, trace_id).into_response(),
+    };
+    if !ok {
+        return AppError::from_core(
+            CoreError::Unauthorized("current password is incorrect".to_string()),
+            instance,
+            trace_id,
+        )
+        .into_response();
+    }
+
+    let new_pw = req.new_password;
+    let new_hash = match state.run_argon2(move || hash_password(&new_pw)).await {
+        Ok(h) => h,
+        Err(err) => return AppError::from_core(err, instance, trace_id).into_response(),
+    };
+
+    let now_ms = now_utc_ms();
+    if let Err(err) = state
+        .repos
+        .users
+        .update_password_and_revoke_sessions(auth.user.id, &new_hash, now_ms)
+        .await
+    {
+        return AppError::from_core(err, instance, trace_id).into_response();
+    }
+    state.caches.invalidate_user_auth(auth.user.id).await;
+
+    issue_session_response(
+        &state,
+        auth.user,
+        auth.group,
+        &client_ip,
+        "auth.password_change",
+        StatusCode::OK,
+        "password updated",
+        instance,
+        &trace_id,
+    )
+    .await
 }
 
 /// `POST /api/v1/auth/logout` — deletes session, evicts cache, clears cookie.
