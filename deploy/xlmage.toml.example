@@ -20,14 +20,14 @@ global_max_body_bytes = 52428800
 request_timeout_secs = 60
 
 [security]
-# 至少 32 字节 Base64 随机主密钥；建议通过 XLMAGE__SECURITY__MASTER_KEY_FILE（优先）
-# 或 XLMAGE__SECURITY__MASTER_KEY 环境变量注入。
-# 服务端经 HKDF 派生出策略凭据加密键（ChaCha20-Poly1305）与动态缩放/临时链接 HMAC 键。
+# 至少 32 字节 Base64 随机主密钥；建议通过 XLMAGE__SECURITY__MASTER_KEY 或
+# XLMAGE__SECURITY__MASTER_KEY_FILE 注入（两者同时配置时，内联 `master_key` 优先于 `master_key_file`）。
+# 服务端经 HKDF 派生出策略凭据加密键（ChaCha20-Poly1305）与动态缩放/临时链接/预签名票据 HMAC 键。
 # 可用 `xlmage keygen` 或 `openssl rand -base64 32` 生成，并限制文件权限为 0600。
 master_key_file = "/data/master.key"
 # 默认安全基线：全部关闭危险入口，初始化完成后游客组上传（role_groups[0].can_upload）在 DB 中同样默认关闭。
 allow_registration = false                      # 默认关闭开放注册
-allow_url_fetch = false                         # [V1] 默认关闭远程 URL 抓取（启用后内置 SSRF 纵深防御）
+allow_url_fetch = false                         # 默认关闭远程 URL 抓取（双开关总闸：还须在后台系统设置中开启；内置 SSRF 纵深防御）
 allow_svg_upload = false                        # 默认禁传 SVG（防存储型 XSS）
 secure_cookies = true                           # 仅本地纯 HTTP 调试时设为 false
 
@@ -55,15 +55,16 @@ memory_max_bytes = 67108864                     # moka 进程内缓存上限（6
 enabled = true
 concurrency = 2
 ttl_sweep_interval_secs = 60
+delete_grace_period_secs = 3600                 # 软删除宽限期（秒），期内可在回收站恢复；设为 0 则立即入队物理删除
 
 [compat]
-# [V1] 可选生态兼容层，需编译对应 feature 且此处显式开启；默认全关
+# 可选生态兼容层（已内置编译，通过配置开关控制，默认全关；复用原生上传、统计与软删宽限期管线）
 smms_enabled = false
 lsky_enabled = false
-mount_at_root = "none"                          # "none" | "lsky-v1" | "smms-v2"（慎用，会接管对应主路径）
+mount_at_root = "none"                          # "none" | "lsky-v1" | "smms-v2"（慎用：lsky-v1 会替换 4 个原生 /api/v1 路由，破坏原生管理台）
 
 [telemetry]
 log_level = "info"
 log_format = "json"                             # "json" | "pretty"
-metrics_enabled = false                         # [V1] Prometheus /metrics 导出（需编译 metrics feature）
-metrics_bind = "127.0.0.1:9090"                 # [V1] 默认仅绑定独立内网端口，避免与公网路由混用
+metrics_enabled = false                         # Prometheus /metrics 导出（已内置，默认关闭；仅暴露于独立监听器）
+metrics_bind = "127.0.0.1:9090"                 # 独立内网监听地址，严禁与公网主路由混用

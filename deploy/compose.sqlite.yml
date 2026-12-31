@@ -3,7 +3,7 @@
 # 首次启动准备（在 deploy/ 目录下执行，非 root 运行用户 UID/GID 65532）：
 #   cd deploy
 #   mkdir -p ./data/tmp
-#   openssl rand -base64 32 > ./data/master.key   # 或待 CLI 完成后使用 `xlmage keygen`
+#   openssl rand -base64 32 > ./data/master.key   # 或使用 `xlmage keygen`
 #   chmod 600 ./data/master.key
 #   chown -R 65532:65532 ./data
 #   cp .env.example .env && editor .env           # 至少修改 PUBLIC_BASE_URL
@@ -14,7 +14,7 @@
 services:
   xlmage:
     image: ghcr.io/<org>/xlmage:minimal
-    # 本地自行构建镜像时取消注释（待 M4 联合实测 Dockerfile.minimal）：
+    # 本地自行构建镜像时取消注释（deploy/Dockerfile.minimal 已在 Linux musl/scratch 实测通过）：
     # build:
     #   context: ..
     #   dockerfile: deploy/Dockerfile.minimal
@@ -49,11 +49,11 @@ services:
       - no-new-privileges:true
     cap_drop:
       - ALL
-    # scratch 镜像不含 shell / curl / wget；待 M3/M4 提供 `xlmage healthcheck` 子命令后取消注释
-    # （或改用 alpine 基础镜像探测 http://127.0.0.1:8080/healthz 与 /readyz）：
+    # 极简镜像已内置 HEALTHCHECK（CMD ["/usr/local/bin/xlmage", "healthcheck"]，探测 /readyz）；
+    # 如需覆盖探测间隔或目标地址，取消下方注释：
     # healthcheck:
     #   test: ["CMD", "/usr/local/bin/xlmage", "healthcheck"]
     #   interval: 30s
-    #   timeout: 3s
+    #   timeout: 5s
     #   start_period: 10s
     #   retries: 3
