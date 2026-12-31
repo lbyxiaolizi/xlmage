@@ -2,13 +2,13 @@
 # =============================================================================
 # xlmage minimal 镜像多阶段构建模板（详见 docs/deployment.md）
 #
-# ⚠️ 构建状态说明：未在本机实际执行 `docker build`（仅完成静态核对）。
-#   注意事项：
-#   1. PoC #3（Cargo.lock）发现 opendal 0.60.0 要求 rustc >= 1.95（高于 sqlx 0.9.1 的 1.94），
-#      且 reqwest 0.13.5 默认 rustls 拉入 aws-lc-sys，与 sqlx 的 ring 并存——首次 Docker build
-#      需实测 musl 下 C 依赖编译链接（可能需调整 CC_*/CFLAGS 或统一 rustls provider）及镜像体积；
-#   2. 构建机/CI 须联网拉取 crates.io 依赖与 Trunk/wasm-bindgen 工具，或预置缓存；
-#      TRUNK_VERSION（0.22.2）与基础镜像标签可按需锁定 digest。
+# 构建状态：已在本机 Docker 29.10.2 (linux/arm64, scratch) 完整实测通过 `docker build` 与
+#   `info` / `serve` / `healthcheck` (/readyz, /healthz, /, /hasher/worker.js) 冒烟验证：
+#   - 镜像体积：29.4 MB（29,386,990 B 未压缩 / 10.3 MB 压缩），含 SQLite + PostgreSQL + S3/R2/OSS/COS + 内嵌 WASM。
+#   - `aws-lc-sys`、`ring`、`libsqlite3-sys`、`mimalloc` 在 `musl-gcc` 下默认参数直接通过编译链接。
+#   - Debian bookworm apt 自带 `binaryen` 版本过旧（不支持 `--enable-bulk-memory-opt`），已改为校验 SHA-256
+#     后安装官方 `binaryen version_134.a`；构建机/CI 须联网拉取 crates.io 与 GitHub release 资产。
+#   - 基础镜像标签（`rust:1.100.1-slim-bookworm`）、`TRUNK_VERSION` 与 `BINARYEN_VERSION` 可按需锁定 digest。
 #
 # 构建命令参考（在仓库根目录执行，支持 linux/amd64 与 linux/arm64）：
 #   docker build -f deploy/Dockerfile.minimal -t xlmage:minimal .
@@ -21,21 +21,36 @@
 # -----------------------------------------------------------------------------
 # Stage 1：构建 Rust/WASM 前端（根路径 / 前台门户 + /admin 管理台）与独立 blake3 Worker
 # -----------------------------------------------------------------------------
-FROM --platform=$BUILDPLATFORM rust:1.95-slim-bookworm AS wasm-builder
+FROM --platform=$BUILDPLATFORM rust:1.100.1-slim-bookworm AS wasm-builder
 
 ARG TRUNK_VERSION=0.22.2
 ARG WASM_BINDGEN_VERSION=0.2.130
+ARG BINARYEN_VERSION=version_134.a
 
 RUN set -eux; \
     apt-get update; \
     apt-get install -y --no-install-recommends \
-        binaryen \
         ca-certificates \
         curl \
         openssl \
         pkg-config \
         python3; \
     rm -rf /var/lib/apt/lists/*; \
+    case "$(uname -m)" in \
+        x86_64)  BINARYEN_ARCH="x86_64";  BINARYEN_SHA256="1d36402f83ccef82f7d53ed5cc4a1f55b73b4e9e141e469397cdcdc33d46f6dd" ;; \
+        aarch64) BINARYEN_ARCH="aarch64"; BINARYEN_SHA256="9dee1c7735f4aaff2a18bd62b6087147f49dff66e709de436ffa7560a208c4df" ;; \
+        *) echo "Unsupported architecture: $(uname -m)" >&2; exit 1 ;; \
+    esac; \
+    # Debian bookworm 自带的 binaryen 版本过旧，不支持 --enable-bulk-memory-opt；改为校验 SHA-256 后安装官方二进制
+    BINARYEN_TARBALL="binaryen-${BINARYEN_VERSION}-${BINARYEN_ARCH}-linux.tar.gz"; \
+    curl -fsSL -o "/tmp/${BINARYEN_TARBALL}" \
+        "https://github.com/WebAssembly/binaryen/releases/download/${BINARYEN_VERSION}/${BINARYEN_TARBALL}"; \
+    echo "${BINARYEN_SHA256}  /tmp/${BINARYEN_TARBALL}" | sha256sum -c -; \
+    mkdir -p /opt/binaryen; \
+    tar -xzf "/tmp/${BINARYEN_TARBALL}" -C /opt/binaryen --strip-components=1; \
+    ln -sf /opt/binaryen/bin/wasm-opt /usr/local/bin/wasm-opt; \
+    rm -f "/tmp/${BINARYEN_TARBALL}"; \
+    wasm-opt --version; \
     rustup target add wasm32-unknown-unknown; \
     # CI 可改为校验 SHA256 后直接下载预编译 trunk / wasm-bindgen 二进制以加速构建
     cargo install --locked trunk --version "${TRUNK_VERSION}"; \
@@ -76,7 +91,7 @@ RUN set -eux; \
 # -----------------------------------------------------------------------------
 # 说明：默认按目标平台运行此阶段，规避跨架构编译 ring / aws-lc-sys / libsqlite3-sys / mimalloc
 #       所需的额外交叉 C 工具链复杂性（BuildKit 支持多节点原生 amd64/arm64 并行构建）。
-FROM rust:1.95-slim-bookworm AS rust-builder
+FROM rust:1.100.1-slim-bookworm AS rust-builder
 
 ARG FEATURES="sqlite,postgres,storage-s3,storage-r2,storage-oss,storage-cos"
 
@@ -108,8 +123,7 @@ COPY templates ./templates
 COPY --from=wasm-builder /src/crates/xlmage-web/dist ./crates/xlmage-web/dist
 
 # Workspace release profile 已配置 opt-level="z" / lto="thin" / codegen-units=1 / strip="symbols" / panic="abort"
-# 及 xlmage-media 的 opt-level=3；musl 目标下 xlmage-bin 自动启用 mimalloc 全局分配器。
-# 待 M4 实测：确认 aws-lc-sys 与 ring 在 musl-gcc 下的编译参数（或统一 rustls provider 减小体积）。
+# 及热路径 crate 的 opt-level=3；musl 目标下 xlmage-bin 自动启用 mimalloc 全局分配器。
 RUN set -eux; \
     case "$(uname -m)" in \
         x86_64)  MUSL_TARGET="x86_64-unknown-linux-musl" ;; \

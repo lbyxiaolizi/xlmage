@@ -1,0 +1,34 @@
+# VCS and CI metadata
+.git
+.github
+
+# Rust build artifacts
+target/
+**/target/
+
+# Local runtime data, secrets, and databases
+data/
+deploy/data/
+deploy/secrets/
+*.db
+*.db-wal
+*.db-shm
+*.db-journal
+.env
+**/.env
+master.key
+**/master.key
+
+# Prebuilt frontend / WASM artifacts (rebuilt cleanly in Stage 1)
+crates/xlmage-web/dist/*
+crates/xlmage-hasher-wasm/pkg/
+
+# Logs, editor, and OS noise
+*.log
+.DS_Store
+**/.DS_Store
+
+# Non-build documentation and scripts
+docs/
+scripts/
+README.md
