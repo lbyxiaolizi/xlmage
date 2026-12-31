@@ -5,6 +5,7 @@ pub mod api;
 pub mod auth;
 pub mod error;
 pub mod gateway;
+pub mod metrics;
 pub mod middleware;
 pub mod openapi;
 pub mod ssr;
@@ -16,6 +17,7 @@ pub mod urls;
 pub mod worker;
 
 use std::net::SocketAddr;
+use std::sync::Arc;
 use std::time::Duration;
 
 use axum::Router;
@@ -123,6 +125,18 @@ pub async fn serve(config: AppConfig) -> Result<(), CoreError> {
         .map_err(|e| CoreError::Internal(format!("failed to read listener addr: {e}")))?;
     tracing::info!(bind = %local_addr, public_base_url = %state.config.server.public_base_url, "xlmage server listening");
 
+    let metrics_handle = if state.config.telemetry.metrics_enabled {
+        let (_metrics_addr, handle) = metrics::spawn_metrics_server(
+            &state.config.telemetry.metrics_bind,
+            Arc::clone(metrics::global()),
+            state.shutdown.clone(),
+        )
+        .await?;
+        Some(handle)
+    } else {
+        None
+    };
+
     let workers = worker::spawn_background_workers(state.clone());
     let shutdown = state.shutdown.clone();
 
@@ -140,6 +154,9 @@ pub async fn serve(config: AppConfig) -> Result<(), CoreError> {
     state.shutdown.cancel();
     let drain = tokio::time::timeout(worker::WORKER_DRAIN_TIMEOUT, async move {
         for handle in workers {
+            let _ = handle.await;
+        }
+        if let Some(handle) = metrics_handle {
             let _ = handle.await;
         }
     })

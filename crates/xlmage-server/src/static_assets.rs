@@ -166,11 +166,12 @@ pub async fn serve_spa_asset(
 }
 
 fn is_reserved_prefix(path: &str) -> bool {
-    matches!(path, "api" | "i" | "s" | "r")
+    matches!(path, "api" | "i" | "s" | "r" | "metrics")
         || path.starts_with("api/")
         || path.starts_with("i/")
         || path.starts_with("s/")
         || path.starts_with("r/")
+        || path.starts_with("metrics/")
 }
 
 fn has_unsafe_path_pattern(raw_path: &str, trimmed: &str) -> bool {
