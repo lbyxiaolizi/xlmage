@@ -3,6 +3,7 @@
 
 pub mod api;
 pub mod auth;
+pub mod compat;
 pub mod error;
 pub mod gateway;
 pub mod metrics;
@@ -65,6 +66,9 @@ pub fn build_router(state: AppState) -> Router {
         header::HeaderName::from_static("x-csrf-token"),
     ];
 
+    let lsky_at_root = state.config.compat.lsky_enabled
+        && state.config.compat.mount_at_root == xlmage_core::MountAtRoot::LskyV1;
+
     Router::new()
         // Probes
         .route("/healthz", get(api::auth_api::healthz))
@@ -83,8 +87,9 @@ pub fn build_router(state: AppState) -> Router {
         // Media delivery gateway
         .route("/r/{short_id}", get(gateway::get_original))
         .route("/r/{short_id}/{variant}", get(gateway::get_variant))
-        // REST API v1
-        .merge(api::build_api_router())
+        // REST API v1 (+ optional Lsky Pro v1 root replacement) & compat layers
+        .merge(api::build_api_router_with_compat(lsky_at_root))
+        .merge(compat::build_compat_router(&state.config.compat))
         // Embedded root-path Leptos CSR SPA host
         .route("/", get(static_assets::serve_spa_index))
         .route("/explore", get(static_assets::serve_spa_index))

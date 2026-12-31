@@ -53,6 +53,54 @@ pub(crate) async fn execute_upload(
     trace_id: &str,
     guest_only: bool,
 ) -> Result<UploadDataDto, AppError> {
+    execute_upload_inner(
+        state,
+        headers,
+        client_ip,
+        multipart,
+        instance,
+        trace_id,
+        guest_only,
+        false,
+    )
+    .await
+}
+
+/// Upload pipeline variant enabling Lsky Pro v1 `permission` (`1` = public, `0` = private)
+/// mapping for authenticated callers while preserving every security invariant of [`execute_upload`].
+pub(crate) async fn execute_upload_compat(
+    state: &AppState,
+    headers: &HeaderMap,
+    client_ip: &str,
+    multipart: Multipart,
+    instance: &str,
+    trace_id: &str,
+    allow_lsky_permission: bool,
+) -> Result<UploadDataDto, AppError> {
+    execute_upload_inner(
+        state,
+        headers,
+        client_ip,
+        multipart,
+        instance,
+        trace_id,
+        false,
+        allow_lsky_permission,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_upload_inner(
+    state: &AppState,
+    headers: &HeaderMap,
+    client_ip: &str,
+    multipart: Multipart,
+    instance: &str,
+    trace_id: &str,
+    guest_only: bool,
+    allow_lsky_permission: bool,
+) -> Result<UploadDataDto, AppError> {
     // Step 1: Authentication & role group resolution.
     let auth: Option<AuthContext> = if guest_only {
         None
@@ -105,6 +153,7 @@ pub(crate) async fn execute_upload(
         multipart,
         !guest_only && auth.is_some(),
         !guest_only,
+        allow_lsky_permission,
         max_bytes,
     )
     .await

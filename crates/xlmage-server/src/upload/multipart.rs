@@ -30,6 +30,7 @@ pub(super) async fn parse_upload_multipart(
     mut multipart: Multipart,
     allow_overrides: bool,
     allow_ttl: bool,
+    allow_lsky_permission: bool,
     max_bytes: u64,
 ) -> Result<ParsedMultipartUpload, CoreError> {
     let mut staged: Option<StagedUpload> = None;
@@ -90,6 +91,19 @@ pub(super) async fn parse_upload_multipart(
                     if !trimmed.is_empty() {
                         form.visibility =
                             Some(ImageVisibility::from_str(trimmed).map_err(CoreError::from)?);
+                    }
+                }
+                "permission" if allow_overrides && allow_lsky_permission => {
+                    let txt = field.text().await.unwrap_or_default();
+                    match txt.trim() {
+                        "1" => form.visibility = Some(ImageVisibility::Public),
+                        "0" => form.visibility = Some(ImageVisibility::Private),
+                        "" => {}
+                        _ => {
+                            return Err(CoreError::InvalidRequest(
+                                "permission must be '0' (private) or '1' (public)".to_string(),
+                            ));
+                        }
                     }
                 }
                 "expires_in_seconds" if allow_ttl => {

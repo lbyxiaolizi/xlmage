@@ -27,7 +27,7 @@ pub(super) const MAX_SNIFF_HEADER_BYTES: usize = 64 * 1024;
 pub(super) const IN_MEMORY_SPOOL_LIMIT: usize = 4 * 1024 * 1024;
 pub(super) const MAX_EXPIRES_IN_SECONDS: u64 = 10 * 365 * 24 * 3600; // 10 years
 
-pub(crate) use service::execute_upload;
+pub(crate) use service::{execute_upload, execute_upload_compat};
 pub use service::resolve_group_strategy;
 
 /// `POST /api/v1/upload` — streaming multipart upload with magic sniffing, SVG quarantine,

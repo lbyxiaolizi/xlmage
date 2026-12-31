@@ -21,6 +21,38 @@ use crate::upload::{
 };
 
 pub fn build_api_router() -> Router<AppState> {
+    build_api_router_with_compat(false)
+}
+
+/// Builds the `/api/v1/*` router. When `lsky_at_root` is `true` (`compat.lsky_enabled &&
+/// compat.mount_at_root == LskyV1`), the 4 colliding method handlers are replaced in-place
+/// with Lsky Pro v1 handlers so Axum never panics on duplicate routes.
+pub fn build_api_router_with_compat(lsky_at_root: bool) -> Router<AppState> {
+    let tokens_route = if lsky_at_root {
+        get(auth_api::list_tokens).post(crate::compat::lsky::create_token)
+    } else {
+        get(auth_api::list_tokens).post(auth_api::create_token)
+    };
+    let upload_route = if lsky_at_root {
+        post(crate::compat::lsky::upload_root)
+    } else {
+        post(upload_image)
+    };
+    let images_list_route = if lsky_at_root {
+        get(crate::compat::lsky::list_images_root)
+    } else {
+        get(images::list_images)
+    };
+    let image_item_route = if lsky_at_root {
+        get(images::get_image)
+            .patch(images::update_image)
+            .delete(crate::compat::lsky::delete_image)
+    } else {
+        get(images::get_image)
+            .patch(images::update_image)
+            .delete(images::delete_image)
+    };
+
     Router::new()
         // OpenAPI 3.x spec
         .route("/api/v1/openapi.json", get(openapi_json))
@@ -41,13 +73,10 @@ pub fn build_api_router() -> Router<AppState> {
             get(exports::get_public_export),
         )
         // API tokens
-        .route(
-            "/api/v1/tokens",
-            get(auth_api::list_tokens).post(auth_api::create_token),
-        )
+        .route("/api/v1/tokens", tokens_route)
         .route("/api/v1/tokens/{id}", delete(auth_api::revoke_token))
         // Upload & precheck
-        .route("/api/v1/upload", post(upload_image))
+        .route("/api/v1/upload", upload_route)
         .route("/api/v1/upload/precheck", post(upload_precheck))
         .route("/api/v1/upload/instant", post(upload_instant))
         .route("/api/v1/upload/from-url", post(upload_from_url))
@@ -65,7 +94,7 @@ pub fn build_api_router() -> Router<AppState> {
             "/api/v1/images/by-token/{token}/confirm",
             post(images::confirm_delete_image_by_token),
         )
-        .route("/api/v1/images", get(images::list_images))
+        .route("/api/v1/images", images_list_route)
         .route(
             "/api/v1/images/batch-update",
             post(images::batch_update_images),
@@ -82,12 +111,7 @@ pub fn build_api_router() -> Router<AppState> {
             "/api/v1/images/{short_id}/restore",
             post(images::restore_image),
         )
-        .route(
-            "/api/v1/images/{short_id}",
-            get(images::get_image)
-                .patch(images::update_image)
-                .delete(images::delete_image),
-        )
+        .route("/api/v1/images/{short_id}", image_item_route)
         // Albums
         .route(
             "/api/v1/albums",

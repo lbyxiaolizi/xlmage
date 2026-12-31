@@ -1108,7 +1108,7 @@ async fn execute_delete_by_token(
     match state
         .repos
         .images
-        .soft_delete_with_grace(img.id, None, now_utc_ms(), delete_grace_ms(&state))
+        .soft_delete_with_grace(img.id, None, now_utc_ms(), delete_grace_ms(state))
         .await?
     {
         DeleteImageOutcome::Deleted {
