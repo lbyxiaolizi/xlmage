@@ -14,7 +14,7 @@ use xlmage_shared::{
     StorageDriverConfig, StorageStatsOverviewDto, StorageStrategyDto, StrategyTestResult,
     SystemSettings,
     UpdateAlbumRequest, UpdateImageRequest, UpdateRoleGroupRequest, UpdateStorageStrategyRequest,
-    UpdateUserRequest, UserDto, UserRole,
+    UpdateUserRequest, UploadDataDto, UploadFromUrlRequest, UserDto, UserRole,
 };
 
 use crate::js::{self, RawHttpResponse};
@@ -227,6 +227,13 @@ pub async fn upload_instant(
     csrf: &str,
 ) -> Result<xlmage_shared::UploadDataDto, ApiError> {
     post("/api/v1/upload/instant", req, Some(csrf)).await
+}
+
+pub async fn upload_from_url(
+    req: &UploadFromUrlRequest,
+    csrf: Option<&str>,
+) -> Result<UploadDataDto, ApiError> {
+    post("/api/v1/upload/from-url", req, csrf).await
 }
 
 // ---------------------------------------------------------------------------

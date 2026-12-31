@@ -17,14 +17,14 @@ use leptos::prelude::*;
 use leptos::task::spawn_local;
 use leptos::web_sys::{self, DragEvent, File, HtmlInputElement};
 use xlmage_shared::{
-    AlbumDto, ImageVisibility, ShortId, StorageStrategyDto, UploadDataDto, UploadInstantRequest,
-    UploadPrecheckResponse,
+    AlbumDto, ImageVisibility, ShortId, StorageStrategyDto, UploadDataDto, UploadFromUrlRequest,
+    UploadInstantRequest, UploadPrecheckResponse,
 };
 
 use crate::api;
 use crate::i18n::{pick, pick_untracked, t, use_i18n};
 use crate::js::{self, ListenerGuard, UploadFormMeta, WorkerHandle, XhrHandle};
-use crate::state::{AuthState, use_app_state};
+use crate::state::{AuthState, ToastKind, use_app_state};
 use crate::util::{copy_with_toast, format_bytes, parse_i64, parse_positive_u64};
 
 pub const MAX_UPLOAD_CONCURRENCY: usize = 2;
@@ -179,6 +179,31 @@ pub fn should_fallback_after_instant_error(status: u16) -> bool {
     matches!(status, 404 | 409)
 }
 
+/// Lightweight client-side check that a remote fetch URL uses HTTP(S) with a non-empty host.
+/// Full SSRF validation and DNS pinning remain authoritative on the server.
+pub fn is_valid_http_url(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    let rest = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"));
+    let Some(after_scheme) = rest else {
+        return false;
+    };
+    let host = after_scheme.split(['/', '?', '#']).next().unwrap_or("");
+    !host.is_empty() && !host.chars().any(char::is_whitespace)
+}
+
+fn format_url_fetch_error(status: u16, detail: &str) -> String {
+    let en = !pick_untracked("", "1").is_empty();
+    match status {
+        403 if en => format!("URL fetch forbidden (403): {detail}"),
+        403 => format!("无权远程拉取 URL（403）：{detail}"),
+        422 if en => format!("URL rejected (422): {detail}"),
+        422 => format!("URL 被安全策略拒绝或图片无效（422）：{detail}"),
+        _ => detail.to_string(),
+    }
+}
+
 #[derive(Clone)]
 struct RcCallback(std::rc::Rc<dyn Fn(RcCallback)>);
 
@@ -233,11 +258,21 @@ pub fn UploadWorkbench(
     let albums = RwSignal::new(Vec::<AlbumDto>::new());
     let strategies = RwSignal::new(Vec::<StorageStrategyDto>::new());
     let file_input_ref = NodeRef::<leptos::html::Input>::new();
+    let remote_url = RwSignal::new(String::new());
+    let url_busy = RwSignal::new(false);
+    let url_error = RwSignal::new(Option::<String>::None);
 
     let handles: StoredValue<ActiveHandles, LocalStorage> =
         StoredValue::new_local(ActiveHandles::new());
 
     let is_authenticated = move || matches!(state.auth.get(), AuthState::Authenticated(_));
+    let show_url_fetch = move || {
+        is_authenticated()
+            && state
+                .public_settings
+                .get()
+                .is_some_and(|s| s.allow_url_fetch)
+    };
 
     // Load albums (and strategies if admin) only when signed in.
     Effect::new(move |_| {
@@ -824,6 +859,103 @@ pub fn UploadWorkbench(
         }
     };
 
+    let on_url_submit = move |ev: leptos::ev::SubmitEvent| {
+        ev.prevent_default();
+        if url_busy.get_untracked() {
+            return;
+        }
+        let raw_url = remote_url.get_untracked().trim().to_string();
+        if !is_valid_http_url(&raw_url) {
+            url_error.set(Some(
+                pick_untracked(
+                    "请输入有效的 http:// 或 https:// 图片 URL",
+                    "Enter a valid http:// or https:// image URL",
+                )
+                .to_string(),
+            ));
+            return;
+        }
+        let vis = ImageVisibility::from_str(&visibility.get_untracked()).ok();
+        let aid_raw = album_id.get_untracked();
+        let aid = if aid_raw.trim().is_empty() {
+            None
+        } else {
+            match ShortId::parse(aid_raw.trim()) {
+                Ok(id) => Some(id),
+                Err(_) => {
+                    url_error.set(Some(
+                        pick_untracked("所选相册 ID 无效", "Selected album ID is invalid")
+                            .to_string(),
+                    ));
+                    return;
+                }
+            }
+        };
+        let sid = parse_i64(&strategy_id.get_untracked());
+        let ttl = parse_positive_u64(&ttl_secs.get_untracked());
+        let csrf = state.csrf_token();
+        let req = UploadFromUrlRequest {
+            url: raw_url,
+            filename: None,
+            strategy_id: sid,
+            album_id: aid,
+            visibility: vis,
+            expires_in_seconds: ttl,
+        };
+        url_busy.set(true);
+        url_error.set(None);
+        spawn_local(async move {
+            let res = api::upload_from_url(&req, csrf.as_deref()).await;
+            let _ = url_busy.try_set(false);
+            match res {
+                Ok(data) => {
+                    if record_history {
+                        js::push_guest_history(&data);
+                    }
+                    let Some(id) = next_id.try_get_untracked() else {
+                        return;
+                    };
+                    let _ = next_id.try_set(id.wrapping_add(1));
+                    let name = data.filename.clone();
+                    let size = data.size;
+                    let preview_url = data.thumbnail_url.clone();
+                    let _ = items.try_update(|list| {
+                        list.push(QueueItem {
+                            id,
+                            name,
+                            size,
+                            preview_url,
+                            status: RwSignal::new(UploadStatus::Done(Box::new(data))),
+                            precheck_hit: RwSignal::new(false),
+                            note: RwSignal::new(Some(
+                                pick_untracked("远程 URL 拉取", "Fetched from URL").to_string(),
+                            )),
+                        });
+                    });
+                    let _ = remote_url.try_set(String::new());
+                    let _ = url_error.try_set(None);
+                    if let Some(cb) = on_uploaded {
+                        cb.run(());
+                    }
+                    state.toast(
+                        ToastKind::Success,
+                        pick_untracked("已从 URL 上传图片", "Uploaded image from URL"),
+                    );
+                }
+                Err(err) => {
+                    if err.is_unauthorized() {
+                        state.clear_auth();
+                    }
+                    if err.status == 403 && err.detail.to_ascii_lowercase().contains("disabled") {
+                        state.reload_public_settings();
+                    }
+                    let msg = format_url_fetch_error(err.status, &err.display_message());
+                    let _ = url_error.try_set(Some(msg));
+                }
+            }
+        });
+    };
+
     let clear_finished = move |_| {
         let to_remove: Vec<(u32, String)> = items
             .get_untracked()
@@ -836,7 +968,9 @@ pub fn UploadWorkbench(
                 h.cancel_item(*id);
                 h.urls.retain(|u| u != url);
             });
-            js::revoke_object_url(url);
+            if url.starts_with("blob:") {
+                js::revoke_object_url(url);
+            }
         }
         items.update(|list| {
             list.retain(|it| !it.status.get_untracked().is_finished());
@@ -1029,6 +1163,36 @@ pub fn UploadWorkbench(
             <button type="button" class="btn btn-primary">{move || pick("选择图片", "Select images")}</button>
         </div>
 
+        <Show when=show_url_fetch>
+            <form class="url-fetch-bar" on:submit=on_url_submit>
+                <input
+                    type="url"
+                    class="input mono"
+                    aria-label=move || pick("远程图片 URL", "Remote image URL")
+                    placeholder=move || pick("粘贴远程图片 URL (https://…) 直接拉取上传", "Paste image URL (https://…) to fetch and upload")
+                    prop:value=move || remote_url.get()
+                    disabled=move || url_busy.get()
+                    required=true
+                    on:input=move |ev| {
+                        remote_url.set(event_target_value(&ev));
+                        if url_error.get_untracked().is_some() {
+                            url_error.set(None);
+                        }
+                    }
+                />
+                <button
+                    type="submit"
+                    class="btn btn-primary"
+                    disabled=move || url_busy.get()
+                >
+                    {move || if url_busy.get() { pick("拉取中…", "Fetching…") } else { pick("拉取上传", "Fetch URL") }}
+                </button>
+            </form>
+            {move || url_error.get().map(|msg| view! {
+                <div class="alert alert-error mt-2" style="margin-bottom: 0;" role="alert">{msg}</div>
+            })}
+        </Show>
+
         <Show when=move || has_finished() || has_done()>
             <div class="btn-group mt-3">
                 <Show when=has_done>
@@ -1176,7 +1340,9 @@ pub fn UploadWorkbench(
                                                             h.cancel_item(id);
                                                             h.urls.retain(|x| x != &remove_url);
                                                         });
-                                                        js::revoke_object_url(&remove_url);
+                                                        if remove_url.starts_with("blob:") {
+                                                            js::revoke_object_url(&remove_url);
+                                                        }
                                                         let _ = items.try_update(|list| list.retain(|x| x.id != id));
                                                     }
                                                 >
@@ -1277,5 +1443,17 @@ mod tests {
         assert!(!should_fallback_after_instant_error(413));
         assert!(!should_fallback_after_instant_error(415));
         assert!(!should_fallback_after_instant_error(429));
+    }
+
+    #[test]
+    fn is_valid_http_url_checks_scheme_and_host() {
+        assert!(is_valid_http_url("https://example.com/a.png"));
+        assert!(is_valid_http_url("  http://cdn.example.org/img?x=1  "));
+        assert!(!is_valid_http_url(""));
+        assert!(!is_valid_http_url("ftp://example.com/a.png"));
+        assert!(!is_valid_http_url("https://"));
+        assert!(!is_valid_http_url("https:///path"));
+        assert!(!is_valid_http_url("https://exa mple.com/a.png"));
+        assert!(!is_valid_http_url("javascript:alert(1)"));
     }
 }

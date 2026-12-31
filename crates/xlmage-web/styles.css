@@ -1517,6 +1517,22 @@ input[type="checkbox"]:checked::after {
   margin-bottom: var(--spacing-24);
 }
 
+.url-fetch-bar {
+  display: flex;
+  align-items: stretch;
+  gap: 8px;
+  margin-top: 12px;
+}
+
+.url-fetch-bar .input {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.url-fetch-bar .btn {
+  flex-shrink: 0;
+}
+
 .upload-list {
   display: flex;
   flex-direction: column;
@@ -3240,6 +3256,10 @@ tbody tr:hover {
 }
 
 @media (max-width: 640px) {
+  .url-fetch-bar {
+    flex-direction: column;
+  }
+
   .overlay {
     padding: 12px;
   }
