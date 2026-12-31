@@ -26,8 +26,8 @@ pub use dto::{
     SetupInitializeRequest, SetupInitializeResponse, SetupStatusResponse, ShareLinkDto,
     StorageStrategyDto, StrategyTestResult, SystemSettings, UnlockShareRequest, UpdateAlbumRequest,
     UpdateImageRequest, UpdateRoleGroupRequest, UpdateSettingRequest, UpdateStorageStrategyRequest,
-    UpdateUserRequest, UploadDataDto, UploadInstantRequest, UploadPrecheckRequest,
-    UploadPrecheckResponse, UserDto,
+    UpdateUserRequest, UploadDataDto, UploadFromUrlRequest, UploadInstantRequest,
+    UploadPrecheckRequest, UploadPrecheckResponse, UserDto,
 };
 pub use enums::{
     AlbumVisibility, ImageState, ImageVisibility, JobState, JobType, MediaVariant, Permission,
@@ -273,5 +273,30 @@ mod tests {
             let back: BatchUpdateImagesRequest = serde_json::from_str(&json).unwrap();
             assert_eq!(back, req);
         }
+    }
+
+    #[test]
+    fn upload_from_url_request_roundtrip() {
+        let sid = ShortId::parse("a9K2xP7mQ4nR").unwrap();
+        let req = UploadFromUrlRequest {
+            url: "https://example.com/pic.png".to_string(),
+            filename: Some("pic.png".to_string()),
+            strategy_id: Some(2),
+            album_id: Some(sid),
+            visibility: Some(ImageVisibility::Private),
+            expires_in_seconds: Some(3600),
+        };
+        let json = serde_json::to_string(&req).unwrap();
+        let back: UploadFromUrlRequest = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, req);
+
+        let minimal: UploadFromUrlRequest =
+            serde_json::from_str(r#"{"url":"https://example.com/a.jpg"}"#).unwrap();
+        assert_eq!(minimal.url, "https://example.com/a.jpg");
+        assert_eq!(minimal.filename, None);
+        assert_eq!(minimal.strategy_id, None);
+        assert_eq!(minimal.album_id, None);
+        assert_eq!(minimal.visibility, None);
+        assert_eq!(minimal.expires_in_seconds, None);
     }
 }

@@ -14,7 +14,7 @@ use axum::routing::{delete, get, post, put};
 use crate::openapi::openapi_json;
 use crate::ssr::delete_confirm_page;
 use crate::state::AppState;
-use crate::upload::{upload_image, upload_instant, upload_precheck};
+use crate::upload::{upload_from_url, upload_image, upload_instant, upload_precheck};
 
 pub fn build_api_router() -> Router<AppState> {
     Router::new()
@@ -45,6 +45,7 @@ pub fn build_api_router() -> Router<AppState> {
         .route("/api/v1/upload", post(upload_image))
         .route("/api/v1/upload/precheck", post(upload_precheck))
         .route("/api/v1/upload/instant", post(upload_instant))
+        .route("/api/v1/upload/from-url", post(upload_from_url))
         // Images (static `/by-token/` routes take precedence over `/{short_id}`)
         .route(
             "/api/v1/images/by-token/{token}",

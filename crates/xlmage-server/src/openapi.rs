@@ -126,6 +126,10 @@ fn doc_precheck() {}
 #[allow(dead_code)]
 fn doc_upload_instant() {}
 
+#[utoipa::path(post, path = "/api/v1/upload/from-url", tag = "upload", responses((status = 201, description = "Fetched and uploaded from remote URL"), (status = 400, description = "Invalid request or remote fetch failed", body = ProblemDetailsSchema), (status = 403, description = "URL fetch disabled, CSRF invalid, or missing scope", body = ProblemDetailsSchema), (status = 413, description = "File too large", body = ProblemDetailsSchema), (status = 415, description = "Unsupported MIME", body = ProblemDetailsSchema), (status = 422, description = "Outbound URL blocked by SSRF policy or invalid image", body = ProblemDetailsSchema), (status = 429, description = "Rate limited", body = ProblemDetailsSchema)))]
+#[allow(dead_code)]
+fn doc_upload_from_url() {}
+
 #[utoipa::path(get, path = "/api/v1/images", tag = "images", responses((status = 200, description = "List owned images")))]
 #[allow(dead_code)]
 fn doc_list_images() {}
@@ -248,6 +252,7 @@ fn doc_admin_settings() {}
         doc_upload,
         doc_precheck,
         doc_upload_instant,
+        doc_upload_from_url,
         doc_list_images,
         doc_get_image,
         doc_update_image,

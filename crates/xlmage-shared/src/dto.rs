@@ -176,6 +176,22 @@ pub struct UploadInstantRequest {
     pub size: Option<u64>,
 }
 
+/// Remote URL fetch upload request (`POST /api/v1/upload/from-url`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UploadFromUrlRequest {
+    pub url: String,
+    #[serde(default)]
+    pub filename: Option<String>,
+    #[serde(default)]
+    pub strategy_id: Option<i64>,
+    #[serde(default)]
+    pub album_id: Option<ShortId>,
+    #[serde(default)]
+    pub visibility: Option<ImageVisibility>,
+    #[serde(default)]
+    pub expires_in_seconds: Option<u64>,
+}
+
 // ---------------------------------------------------------------------------
 // Image & variant DTOs
 // ---------------------------------------------------------------------------

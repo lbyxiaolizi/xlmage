@@ -147,13 +147,14 @@ pub(crate) async fn execute_upload(
         parsed.form.expires_in_seconds,
         target_album.as_ref().map(|a| a.id),
         client_ip,
+        None,
     )
     .await
     .map_err(|err| AppError::from_core(err, instance, trace_id))
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn complete_staged_upload(
+pub(super) async fn complete_staged_upload(
     state: &AppState,
     staged: StagedUpload,
     auth: Option<&AuthContext>,
@@ -163,6 +164,7 @@ async fn complete_staged_upload(
     expires_in_seconds: Option<u64>,
     album_db_id: Option<i64>,
     client_ip: &str,
+    audit_source: Option<&str>,
 ) -> Result<UploadDataDto, CoreError> {
     let settings = state.system_settings().await?;
 
@@ -221,6 +223,19 @@ async fn complete_staged_upload(
     )
     .await?;
 
+    let mut details = serde_json::json!({
+        "strategy_id": strategy.id,
+        "mime": processed.mime,
+        "size": final_size,
+        "deduplicated": persisted.deduplicated,
+        "visibility": visibility.as_str(),
+    });
+    if let Some(source) = audit_source
+        && let Some(obj) = details.as_object_mut()
+    {
+        obj.insert("source".to_string(), serde_json::json!(source));
+    }
+
     state
         .record_audit(
             owner_id,
@@ -228,13 +243,7 @@ async fn complete_staged_upload(
             Some("image"),
             Some(persisted.image.short_id.as_str()),
             Some(client_ip),
-            serde_json::json!({
-                "strategy_id": strategy.id,
-                "mime": processed.mime,
-                "size": final_size,
-                "deduplicated": persisted.deduplicated,
-                "visibility": visibility.as_str(),
-            }),
+            details,
         )
         .await;
 
@@ -259,7 +268,7 @@ async fn complete_staged_upload(
     )
 }
 
-async fn sniff_and_check_policy(
+pub(super) async fn sniff_and_check_policy(
     state: &AppState,
     staged: &StagedUpload,
     group: &RoleGroup,
@@ -592,7 +601,7 @@ pub(super) async fn execute_instant_upload(
     .map_err(|err| AppError::from_core(err, instance, trace_id))
 }
 
-fn enforce_upload_quota_and_permit(
+pub(super) fn enforce_upload_quota_and_permit(
     state: &AppState,
     group: &RoleGroup,
     rl_key: &str,
@@ -611,7 +620,7 @@ fn enforce_upload_quota_and_permit(
         .ok_or_else(|| AppError::rate_limited(2, instance, trace_id))
 }
 
-fn effective_max_file_bytes(state: &AppState, group: &RoleGroup) -> u64 {
+pub(super) fn effective_max_file_bytes(state: &AppState, group: &RoleGroup) -> u64 {
     (group.max_file_bytes.max(1) as u64).min(state.config.server.global_max_body_bytes)
 }
 
@@ -625,7 +634,7 @@ fn validate_blake3_hex(raw: &str) -> Result<String, CoreError> {
     Ok(hash_lower)
 }
 
-async fn validate_target_album(
+pub(super) async fn validate_target_album(
     state: &AppState,
     auth: Option<&AuthContext>,
     album_short_id: Option<&ShortId>,
