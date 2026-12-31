@@ -354,6 +354,27 @@ impl RoleGroupRepo for PgRoleGroupRepo {
             .collect()
     }
 
+    async fn list_all_bindings(&self) -> Result<Vec<GroupStrategy>, CoreError> {
+        let rows = sqlx::query(
+            "SELECT group_id, strategy_id, priority
+            FROM group_strategies
+            ORDER BY group_id ASC, priority ASC, strategy_id ASC",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_sqlx_error)?;
+
+        rows.iter()
+            .map(|row| {
+                Ok(GroupStrategy {
+                    group_id: row.try_get("group_id").map_err(map_sqlx_error)?,
+                    strategy_id: row.try_get("strategy_id").map_err(map_sqlx_error)?,
+                    priority: row.try_get("priority").map_err(map_sqlx_error)?,
+                })
+            })
+            .collect()
+    }
+
     async fn set_group_strategies(
         &self,
         group_id: i64,

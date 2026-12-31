@@ -306,6 +306,25 @@ pub async fn run_full_contract_suite(db: Arc<dyn Database>) {
     let ordered_ids: Vec<i64> = ordered.iter().map(|(s, _)| s.id).collect();
     assert_eq!(ordered_ids, vec![s2.id, s1.id, s3.id]);
     assert_eq!(db.role_groups().list_bindings_for_group(vip.id).await.unwrap().len(), 3);
+    // list_all_bindings returns bindings ordered by group_id ASC, priority ASC, strategy_id ASC
+    db.role_groups()
+        .set_group_strategies(default_group.id, &[(s3.id, 1)])
+        .await
+        .expect("bind default group strategy");
+    let all_bindings = db.role_groups().list_all_bindings().await.unwrap();
+    assert_eq!(all_bindings.len(), 4);
+    assert_eq!(
+        all_bindings
+            .iter()
+            .map(|b| (b.group_id, b.strategy_id, b.priority))
+            .collect::<Vec<_>>(),
+        vec![
+            (default_group.id, s3.id, 1),
+            (vip.id, s2.id, 5),
+            (vip.id, s1.id, 10),
+            (vip.id, s3.id, 20),
+        ]
+    );
     // Disabled strategy s2 is NOT allowed; enabled bound s1 IS allowed
     assert!(!db.role_groups().is_strategy_allowed_for_group(vip.id, s2.id).await.unwrap());
     assert!(db.role_groups().is_strategy_allowed_for_group(vip.id, s1.id).await.unwrap());
@@ -970,6 +989,91 @@ pub async fn run_full_contract_suite(db: Arc<dyn Database>) {
         DeleteImageOutcome::Deleted { .. }
     ));
     assert_eq!(db.albums().count_images(album.id).await.unwrap(), 2);
+
+    // Batch count, JOIN short_ids, and ID->short_id lookup contracts
+    let empty_album = db
+        .albums()
+        .create(NewAlbum {
+            short_id: make_short_id("emp"),
+            owner_id: alice.id,
+            name: "Empty".to_string(),
+            description: None,
+            visibility: AlbumVisibility::Private,
+            now_ms: base_now + 79,
+        })
+        .await
+        .expect("create empty album");
+    let second_album = db
+        .albums()
+        .create(NewAlbum {
+            short_id: make_short_id("sec"),
+            owner_id: alice.id,
+            name: "Second".to_string(),
+            description: None,
+            visibility: AlbumVisibility::Public,
+            now_ms: base_now + 79,
+        })
+        .await
+        .expect("create second album");
+    db.albums()
+        .add_images(second_album.id, &[img_1.id], base_now + 79)
+        .await
+        .expect("add img_1 to second album");
+
+    // Empty inputs return empty maps
+    assert!(db.albums().count_images_batch(&[]).await.unwrap().is_empty());
+    assert!(db.albums().find_short_ids_by_ids(&[]).await.unwrap().is_empty());
+    assert!(db.images().find_short_ids_by_ids(&[]).await.unwrap().is_empty());
+
+    // count_images_batch excludes soft-deleted images (atomic_img/atomic_dedup_img) and omits 0-image albums
+    let counts = db
+        .albums()
+        .count_images_batch(&[album.id, empty_album.id, second_album.id, 999_999])
+        .await
+        .unwrap();
+    assert_eq!(counts.get(&album.id).copied(), Some(2));
+    assert_eq!(counts.get(&second_album.id).copied(), Some(1));
+    assert_eq!(counts.get(&empty_album.id).copied().unwrap_or(0), 0);
+    assert!(!counts.contains_key(&empty_album.id));
+    assert!(!counts.contains_key(&999_999));
+
+    // Duplicate album IDs are safe in count_images_batch
+    let dup_counts = db
+        .albums()
+        .count_images_batch(&[album.id, album.id])
+        .await
+        .unwrap();
+    assert_eq!(dup_counts.get(&album.id).copied(), Some(2));
+
+    // list_short_ids_for_image returns JOINed short_ids ordered by albums.id ASC
+    let mut expected_albums = vec![(album.id, album.short_id.clone()), (second_album.id, second_album.short_id.clone())];
+    expected_albums.sort_by_key(|(id, _)| *id);
+    assert_eq!(
+        db.albums().list_short_ids_for_image(img_1.id).await.unwrap(),
+        expected_albums.into_iter().map(|(_, sid)| sid).collect::<Vec<_>>()
+    );
+    assert!(db.albums().list_short_ids_for_image(999_999).await.unwrap().is_empty());
+
+    // find_short_ids_by_ids maps existing IDs and omits missing IDs
+    let album_sids = db
+        .albums()
+        .find_short_ids_by_ids(&[album.id, empty_album.id, 999_999])
+        .await
+        .unwrap();
+    assert_eq!(album_sids.len(), 2);
+    assert_eq!(album_sids.get(&album.id), Some(&album.short_id));
+    assert_eq!(album_sids.get(&empty_album.id), Some(&empty_album.short_id));
+    assert!(!album_sids.contains_key(&999_999));
+
+    let image_sids = db
+        .images()
+        .find_short_ids_by_ids(&[img_1.id, img_2.id, 999_999])
+        .await
+        .unwrap();
+    assert_eq!(image_sids.len(), 2);
+    assert_eq!(image_sids.get(&img_1.id), Some(&img_1.short_id));
+    assert_eq!(image_sids.get(&img_2.id), Some(&img_2.short_id));
+    assert!(!image_sids.contains_key(&999_999));
 
     // LIKE escaping: "100%" matches "cat_100%.png" only, NOT "dog_photo.png"
     let filtered = db

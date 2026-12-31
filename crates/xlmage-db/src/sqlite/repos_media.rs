@@ -1,5 +1,7 @@
 //! SQLite repositories for `albums`, `album_images`, `images`, and `share_links`.
 
+use std::collections::HashMap;
+
 use async_trait::async_trait;
 use sqlx::sqlite::SqliteRow;
 use sqlx::{QueryBuilder, Row, Sqlite, SqlitePool};
@@ -11,9 +13,42 @@ use xlmage_core::model::{
 };
 use xlmage_core::repo::{AlbumRepo, ImageRepo, ShareLinkRepo};
 use xlmage_shared::{
-    AlbumVisibility, ImageSort, ImageState, ImageVisibility, JobType, ShareTargetType,
+    AlbumVisibility, ImageSort, ImageState, ImageVisibility, JobType, ShareTargetType, ShortId,
     StorageObjectState, TimestampMs,
 };
+
+const SQLITE_IN_BATCH_SIZE: usize = 500;
+
+async fn find_short_ids_in_batches(
+    pool: &SqlitePool,
+    select_prefix: &'static str,
+    col_label: &'static str,
+    ids: &[i64],
+) -> Result<HashMap<i64, ShortId>, CoreError> {
+    if ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let mut out = HashMap::with_capacity(ids.len());
+    for chunk in ids.chunks(SQLITE_IN_BATCH_SIZE) {
+        let mut qb: QueryBuilder<Sqlite> = QueryBuilder::new(select_prefix);
+        let mut sep = qb.separated(", ");
+        for &id in chunk {
+            sep.push_bind(id);
+        }
+        sep.push_unseparated(")");
+        let rows = qb
+            .build()
+            .fetch_all(pool)
+            .await
+            .map_err(map_sqlx_error)?;
+        for row in rows {
+            let id: i64 = row.try_get("id").map_err(map_sqlx_error)?;
+            let raw: String = row.try_get("short_id").map_err(map_sqlx_error)?;
+            out.insert(id, parse_short_id(col_label, raw)?);
+        }
+    }
+    Ok(out)
+}
 
 use super::begin_immediate;
 use super::repos_ops::map_job_row;
@@ -291,6 +326,50 @@ impl AlbumRepo for SqliteAlbumRepo {
         .map_err(map_sqlx_error)
     }
 
+    async fn count_images_batch(
+        &self,
+        album_ids: &[i64],
+    ) -> Result<HashMap<i64, i64>, CoreError> {
+        if album_ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let mut counts = HashMap::new();
+        for chunk in album_ids.chunks(SQLITE_IN_BATCH_SIZE) {
+            let mut qb: QueryBuilder<Sqlite> = QueryBuilder::new(
+                "SELECT ai.album_id, COUNT(*) AS cnt \
+                FROM album_images ai \
+                INNER JOIN images i ON i.id = ai.image_id \
+                WHERE i.state != 'deleted' AND ai.album_id IN (",
+            );
+            let mut sep = qb.separated(", ");
+            for &id in chunk {
+                sep.push_bind(id);
+            }
+            sep.push_unseparated(") GROUP BY ai.album_id");
+            let rows = qb
+                .build()
+                .fetch_all(&self.read_pool)
+                .await
+                .map_err(map_sqlx_error)?;
+            for row in rows {
+                let album_id: i64 = row.try_get("album_id").map_err(map_sqlx_error)?;
+                let cnt: i64 = row.try_get("cnt").map_err(map_sqlx_error)?;
+                counts.insert(album_id, cnt);
+            }
+        }
+        Ok(counts)
+    }
+
+    async fn find_short_ids_by_ids(&self, ids: &[i64]) -> Result<HashMap<i64, ShortId>, CoreError> {
+        find_short_ids_in_batches(
+            &self.read_pool,
+            "SELECT id, short_id FROM albums WHERE id IN (",
+            "albums.short_id",
+            ids,
+        )
+        .await
+    }
+
     async fn create(&self, input: NewAlbum) -> Result<Album, CoreError> {
         let row = sqlx::query(concat!(
             "INSERT INTO albums (
@@ -513,6 +592,23 @@ impl AlbumRepo for SqliteAlbumRepo {
         .map_err(map_sqlx_error)
     }
 
+    async fn list_short_ids_for_image(&self, image_id: i64) -> Result<Vec<ShortId>, CoreError> {
+        let rows = sqlx::query_scalar::<_, String>(
+            "SELECT a.short_id
+            FROM album_images ai
+            INNER JOIN albums a ON a.id = ai.album_id
+            WHERE ai.image_id = ?
+            ORDER BY a.id ASC",
+        )
+        .bind(image_id)
+        .fetch_all(&self.read_pool)
+        .await
+        .map_err(map_sqlx_error)?;
+        rows.into_iter()
+            .map(|raw| parse_short_id("albums.short_id", raw))
+            .collect()
+    }
+
     async fn list_images(
         &self,
         album_id: i64,
@@ -622,6 +718,16 @@ impl ImageRepo for SqliteImageRepo {
             .await
             .map_err(map_sqlx_error)?;
         row.as_ref().map(map_image_row).transpose()
+    }
+
+    async fn find_short_ids_by_ids(&self, ids: &[i64]) -> Result<HashMap<i64, ShortId>, CoreError> {
+        find_short_ids_in_batches(
+            &self.read_pool,
+            "SELECT id, short_id FROM images WHERE id IN (",
+            "images.short_id",
+            ids,
+        )
+        .await
     }
 
     async fn find_by_short_id(&self, short_id: &str) -> Result<Option<ImageRecord>, CoreError> {

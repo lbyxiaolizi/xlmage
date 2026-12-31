@@ -5,10 +5,11 @@
 //!   `BEGIN IMMEDIATE`, or pool types so SQLite, PostgreSQL, and future `[V1]` MySQL share
 //!   the exact same business layer.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use xlmage_shared::{JobState, JobType, ShareTargetType, TimestampMs, VariantKey};
+use xlmage_shared::{JobState, JobType, ShareTargetType, ShortId, TimestampMs, VariantKey};
 
 use crate::error::CoreError;
 use crate::model::{
@@ -55,6 +56,8 @@ pub trait RoleGroupRepo: Send + Sync {
         group_id: i64,
     ) -> Result<Vec<(StorageStrategy, i32)>, CoreError>;
     async fn list_bindings_for_group(&self, group_id: i64) -> Result<Vec<GroupStrategy>, CoreError>;
+    /// Returns all `group_strategies` bindings ordered by `group_id ASC, priority ASC, strategy_id ASC`.
+    async fn list_all_bindings(&self) -> Result<Vec<GroupStrategy>, CoreError>;
     /// Atomically replaces all `group_strategies` rows for `group_id`.
     async fn set_group_strategies(
         &self,
@@ -200,6 +203,11 @@ pub trait AlbumRepo: Send + Sync {
         pagination: Pagination,
     ) -> Result<Page<Album>, CoreError>;
     async fn count_images(&self, album_id: i64) -> Result<i64, CoreError>;
+    /// Counts non-deleted images per album ID in one grouped query.
+    /// Empty input returns an empty map; albums with 0 matching images are omitted.
+    async fn count_images_batch(&self, album_ids: &[i64]) -> Result<HashMap<i64, i64>, CoreError>;
+    /// Maps existing album DB IDs to their `short_id`s. Empty input returns an empty map; missing IDs are omitted.
+    async fn find_short_ids_by_ids(&self, ids: &[i64]) -> Result<HashMap<i64, ShortId>, CoreError>;
     async fn create(&self, input: NewAlbum) -> Result<Album, CoreError>;
     async fn update(
         &self,
@@ -226,6 +234,8 @@ pub trait AlbumRepo: Send + Sync {
     async fn remove_images(&self, album_id: i64, image_ids: &[i64]) -> Result<u64, CoreError>;
     async fn list_album_links(&self, album_id: i64) -> Result<Vec<AlbumImage>, CoreError>;
     async fn list_album_ids_for_image(&self, image_id: i64) -> Result<Vec<i64>, CoreError>;
+    /// Returns `short_id`s of albums containing `image_id` ordered by `albums.id ASC`.
+    async fn list_short_ids_for_image(&self, image_id: i64) -> Result<Vec<ShortId>, CoreError>;
     async fn list_images(
         &self,
         album_id: i64,
@@ -236,6 +246,8 @@ pub trait AlbumRepo: Send + Sync {
 #[async_trait]
 pub trait ImageRepo: Send + Sync {
     async fn find_by_id(&self, id: i64) -> Result<Option<ImageRecord>, CoreError>;
+    /// Maps existing image DB IDs to their `short_id`s. Empty input returns an empty map; missing IDs are omitted.
+    async fn find_short_ids_by_ids(&self, ids: &[i64]) -> Result<HashMap<i64, ShortId>, CoreError>;
     async fn find_by_short_id(&self, short_id: &str) -> Result<Option<ImageRecord>, CoreError>;
     async fn find_with_object_by_short_id(
         &self,
