@@ -7,6 +7,7 @@ mod repos_storage;
 
 use std::str::FromStr;
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
@@ -59,6 +60,7 @@ impl SqliteDatabase {
 
         let write_pool = SqlitePoolOptions::new()
             .max_connections(write_conns)
+            .acquire_timeout(Duration::from_secs(15))
             .after_connect(|conn, _meta| {
                 Box::pin(async move {
                     // busy_timeout MUST run first so concurrent connects wait instead of
@@ -100,6 +102,7 @@ impl SqliteDatabase {
             let read_opts = options.read_only(true).create_if_missing(false);
             SqlitePoolOptions::new()
                 .max_connections(max_connections.max(4))
+                .acquire_timeout(Duration::from_secs(10))
                 .after_connect(|conn, _meta| {
                     Box::pin(async move {
                         sqlx::query("PRAGMA busy_timeout = 5000;")

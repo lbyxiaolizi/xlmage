@@ -107,8 +107,9 @@ pub fn spawn_background_workers(state: AppState) -> Vec<JoinHandle<()>> {
     for idx in 0..count {
         let s = state.clone();
         let worker_id = format!("xlmage-worker-{idx}-{}", &generate_object_uuid()[..8]);
+        let run_lease_recovery = idx == 0;
         handles.push(tokio::spawn(async move {
-            run_job_worker_loop(s, worker_id).await;
+            run_job_worker_loop(s, worker_id, run_lease_recovery).await;
         }));
     }
 
@@ -120,9 +121,11 @@ pub fn spawn_background_workers(state: AppState) -> Vec<JoinHandle<()>> {
     handles
 }
 
-async fn run_job_worker_loop(state: AppState, worker_id: String) {
-    // Reclaim any stale leases left behind by a previous crashed process immediately.
-    if let Err(err) = state.repos.jobs.requeue_expired_leases(now_utc_ms()).await {
+async fn run_job_worker_loop(state: AppState, worker_id: String, run_lease_recovery: bool) {
+    // Only worker 0 runs startup and periodic lease recovery to avoid redundant write contention.
+    if run_lease_recovery
+        && let Err(err) = state.repos.jobs.requeue_expired_leases(now_utc_ms()).await
+    {
         tracing::warn!(worker_id = %worker_id, error = %err, "initial lease recovery failed");
     }
 
@@ -134,7 +137,7 @@ async fn run_job_worker_loop(state: AppState, worker_id: String) {
             break;
         }
 
-        if last_lease_sweep.elapsed() >= LEASE_SWEEP_INTERVAL {
+        if run_lease_recovery && last_lease_sweep.elapsed() >= LEASE_SWEEP_INTERVAL {
             if let Err(err) = state.repos.jobs.requeue_expired_leases(now_utc_ms()).await {
                 tracing::warn!(worker_id = %worker_id, error = %err, "periodic lease recovery failed");
             }
@@ -408,12 +411,31 @@ pub async fn handle_delete_object(state: &AppState, object_id: i64) -> Result<()
         .await;
 
     let variants = state.repos.image_variants.list_by_object(object_id).await?;
+    let mut delete_set = JoinSet::new();
     for v in variants {
         state
             .caches
             .invalidate_media_bytes(obj.strategy_id, &v.object_key)
             .await;
-        backend.delete(&v.object_key).await?;
+        let backend_c = backend.clone();
+        let key = v.object_key;
+        delete_set.spawn(async move { backend_c.delete(&key).await });
+    }
+    let mut delete_err: Option<CoreError> = None;
+    while let Some(res) = delete_set.join_next().await {
+        match res {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) if delete_err.is_none() => delete_err = Some(err),
+            Err(join_err) if delete_err.is_none() => {
+                delete_err = Some(CoreError::Internal(format!(
+                    "variant delete task failed: {join_err}"
+                )));
+            }
+            _ => {}
+        }
+    }
+    if let Some(err) = delete_err {
+        return Err(err);
     }
     backend.delete(&obj.object_key).await?;
 
@@ -461,7 +483,7 @@ pub async fn run_ttl_sweep_once(state: &AppState) -> Result<usize, CoreError> {
     }
 
     let cleanup_ids = state.repos.images.list_expired_for_cleanup(100).await?;
-    let mut woke_delete = false;
+    let mut woke_delete_count: usize = 0;
     let mut stats_dirty = !expired_ids.is_empty();
     for id in &cleanup_ids {
         if let DeleteImageOutcome::Deleted {
@@ -475,14 +497,17 @@ pub async fn run_ttl_sweep_once(state: &AppState) -> Result<usize, CoreError> {
             .await?
         {
             state.caches.invalidate_object_variants(object_id).await;
-            woke_delete = true;
+            woke_delete_count += 1;
             stats_dirty = true;
         }
     }
     if stats_dirty {
         state.caches.invalidate_stats();
     }
-    if woke_delete {
+    if woke_delete_count > 1 {
+        state.job_notify.notify_waiters();
+        state.job_notify.notify_one();
+    } else if woke_delete_count == 1 {
         state.job_notify.notify_one();
     }
 

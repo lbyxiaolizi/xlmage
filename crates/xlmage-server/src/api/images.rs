@@ -885,7 +885,7 @@ pub async fn batch_delete_images(
     let now_ms = now_utc_ms();
     let mut succeeded_ids = Vec::with_capacity(ids.len());
     let mut skipped_ids = Vec::new();
-    let mut any_marked_deleting = false;
+    let mut marked_deleting_count: usize = 0;
 
     for short_id in &ids {
         let item = match state
@@ -941,7 +941,7 @@ pub async fn batch_delete_images(
                 }
                 if object_marked_deleting {
                     state.caches.invalidate_object_variants(object_id).await;
-                    any_marked_deleting = true;
+                    marked_deleting_count += 1;
                 }
                 succeeded_ids.push(short_id.clone());
             }
@@ -955,7 +955,10 @@ pub async fn batch_delete_images(
     if !succeeded_ids.is_empty() {
         state.caches.invalidate_stats();
     }
-    if any_marked_deleting {
+    if marked_deleting_count > 1 {
+        state.job_notify.notify_waiters();
+        state.job_notify.notify_one();
+    } else if marked_deleting_count == 1 {
         state.job_notify.notify_one();
     }
 

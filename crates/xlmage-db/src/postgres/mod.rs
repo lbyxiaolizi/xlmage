@@ -7,6 +7,7 @@ mod repos_storage;
 
 use std::str::FromStr;
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use sqlx::PgPool;
@@ -53,6 +54,9 @@ impl PostgresDatabase {
 
         let pool = PgPoolOptions::new()
             .max_connections(max_connections.max(1))
+            .acquire_timeout(Duration::from_secs(10))
+            .idle_timeout(Duration::from_secs(300))
+            .max_lifetime(Duration::from_secs(1800))
             .connect_with(options)
             .await
             .map_err(map_sqlx_error)?;

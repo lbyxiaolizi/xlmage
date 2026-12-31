@@ -66,6 +66,10 @@ impl ReqwestHttpTransport {
         let client = reqwest::Client::builder()
             .connect_timeout(DEFAULT_CONNECT_TIMEOUT)
             .timeout(DEFAULT_REQUEST_TIMEOUT)
+            .pool_max_idle_per_host(64)
+            .pool_idle_timeout(Duration::from_secs(90))
+            .tcp_nodelay(true)
+            .tcp_keepalive(Duration::from_secs(60))
             .build()
             .map_err(|e| {
                 xlmage_core::CoreError::Config(format!("failed to build storage HTTP client: {e}"))
