@@ -5546,6 +5546,7 @@ dependencies = [
 name = "xlmage-server"
 version = "0.1.0"
 dependencies = [
+ "arc-swap",
  "askama",
  "async-trait",
  "axum",

@@ -52,12 +52,35 @@ pub async fn list_shares(
         Err(err) => return AppError::from_core(err, instance, trace_id).into_response(),
     };
 
+    let mut image_ids = Vec::new();
+    let mut album_ids = Vec::new();
+    for link in &page.items {
+        match link.target_type {
+            ShareTargetType::Image => image_ids.push(link.target_id),
+            ShareTargetType::Album => album_ids.push(link.target_id),
+        }
+    }
+    let image_short_ids = state
+        .repos
+        .images
+        .find_short_ids_by_ids(&image_ids)
+        .await
+        .unwrap_or_default();
+    let album_short_ids = state
+        .repos
+        .albums
+        .find_short_ids_by_ids(&album_ids)
+        .await
+        .unwrap_or_default();
+
     let base = &state.config.server.public_base_url;
     let mut items = Vec::with_capacity(page.items.len());
     for link in &page.items {
-        let target_short_id = resolve_target_short_id(&state, link.target_type, link.target_id)
-            .await
-            .unwrap_or_else(|| ShortId::parse("deleted").expect("valid fallback"));
+        let target_short_id = match link.target_type {
+            ShareTargetType::Image => image_short_ids.get(&link.target_id).cloned(),
+            ShareTargetType::Album => album_short_ids.get(&link.target_id).cloned(),
+        }
+        .unwrap_or_else(|| ShortId::parse("deleted").expect("valid fallback"));
         match to_share_link_dto(base, link, target_short_id) {
             Ok(dto) => items.push(dto),
             Err(err) => return AppError::from_core(err, instance, trace_id).into_response(),
@@ -269,30 +292,5 @@ pub async fn revoke_share(
         )
         .into_response(),
         Err(err) => AppError::from_core(err, instance, trace_id).into_response(),
-    }
-}
-
-async fn resolve_target_short_id(
-    state: &AppState,
-    target_type: ShareTargetType,
-    target_id: i64,
-) -> Option<ShortId> {
-    match target_type {
-        ShareTargetType::Image => state
-            .repos
-            .images
-            .find_by_id(target_id)
-            .await
-            .ok()
-            .flatten()
-            .map(|i| i.short_id),
-        ShareTargetType::Album => state
-            .repos
-            .albums
-            .find_by_id(target_id)
-            .await
-            .ok()
-            .flatten()
-            .map(|a| a.short_id),
     }
 }

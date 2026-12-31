@@ -24,6 +24,7 @@ xlmage-db = { workspace = true, default-features = false }
 xlmage-storage = { workspace = true, default-features = false }
 xlmage-media.workspace = true
 xlmage-shared.workspace = true
+arc-swap.workspace = true
 async-trait.workspace = true
 axum.workspace = true
 base64.workspace = true

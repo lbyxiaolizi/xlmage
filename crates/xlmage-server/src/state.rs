@@ -5,6 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use arc_swap::ArcSwap;
 use async_trait::async_trait;
 use axum::http::HeaderValue;
 use bytes::Bytes;
@@ -15,7 +16,7 @@ use xlmage_core::repo::{Database, Repositories};
 use xlmage_core::security::{KeyContext, SecretBox, TrustedProxies, constant_time_eq, generate_opaque_token, sha256_hex};
 use xlmage_core::{
     ApiToken, CoreError, ImageVariant, ImageWithObject, MediaLimits, MediaProcessor, RateLimiter,
-    RoleGroup, Session, StorageRegistry, TimestampMs, User, now_utc_ms,
+    RoleGroup, Session, StorageRegistry, StorageStrategy, TimestampMs, User, now_utc_ms,
 };
 use xlmage_db::DatabaseHandle;
 use xlmage_media::DefaultMediaProcessor;
@@ -406,6 +407,7 @@ impl StrategyConfigLoader for StrategyDbLoader {
 }
 
 type GroupSemaphoreMap = HashMap<i64, (usize, Arc<Semaphore>)>;
+type StrategyCacheMap = HashMap<i64, StorageStrategy>;
 
 /// Shared application state cloned cheaply across Axum handlers and background workers.
 #[derive(Clone)]
@@ -415,6 +417,7 @@ pub struct AppState {
     pub repos: Repositories,
     pub secret_box: Arc<SecretBox>,
     pub storage: Arc<OpenDalStorageRegistry>,
+    strategy_cache: Arc<ArcSwap<StrategyCacheMap>>,
     pub media: Arc<dyn MediaProcessor>,
     pub media_limits: MediaLimits,
     pub rate_limiter: Arc<RateLimiter>,
@@ -459,6 +462,14 @@ impl AppState {
         let loader = Arc::new(StrategyDbLoader::new(repos.clone(), secret_box.clone()));
         let storage = Arc::new(OpenDalStorageRegistry::with_loader(loader, backend_options));
         let loaded = storage.reload_all().await?;
+        let initial_strategies: StrategyCacheMap = repos
+            .storage_strategies
+            .list_all()
+            .await?
+            .into_iter()
+            .map(|s| (s.id, s))
+            .collect();
+        let strategy_cache = Arc::new(ArcSwap::from_pointee(initial_strategies));
         tracing::info!(loaded_strategies = loaded, "storage registry initialized");
 
         let media_limits = MediaLimits {
@@ -489,6 +500,7 @@ impl AppState {
             repos,
             secret_box,
             storage,
+            strategy_cache,
             media,
             media_limits,
             rate_limiter,
@@ -505,6 +517,47 @@ impl AppState {
     /// Returns the `StorageRegistry` trait object handle.
     pub fn storage_registry(&self) -> Arc<dyn StorageRegistry> {
         self.storage.clone()
+    }
+
+    /// Reloads all storage strategies from DB into the lock-free in-memory cache.
+    pub async fn refresh_strategy_cache(&self) -> Result<usize, CoreError> {
+        let map: StrategyCacheMap = self
+            .repos
+            .storage_strategies
+            .list_all()
+            .await?
+            .into_iter()
+            .map(|s| (s.id, s))
+            .collect();
+        let count = map.len();
+        self.strategy_cache.store(Arc::new(map));
+        Ok(count)
+    }
+
+    /// Reloads a strategy in [`OpenDalStorageRegistry`] and refreshes the in-memory strategy cache.
+    pub async fn reload_strategy_and_cache(&self, strategy_id: i64) -> Result<(), CoreError> {
+        self.storage.reload_strategy(strategy_id).await?;
+        self.refresh_strategy_cache().await?;
+        Ok(())
+    }
+
+    /// Removes a single strategy from the in-memory cache snapshot (fallback after DB delete).
+    pub fn evict_cached_strategy(&self, strategy_id: i64) {
+        self.strategy_cache.rcu(|current| {
+            let mut next = (**current).clone();
+            next.remove(&strategy_id);
+            next
+        });
+    }
+
+    /// Returns a cloned [`StorageStrategy`] from the in-memory cache in O(1) lock-free time.
+    pub fn cached_strategy(&self, strategy_id: i64) -> Option<StorageStrategy> {
+        self.strategy_cache.load().get(&strategy_id).cloned()
+    }
+
+    /// Returns an `Arc` snapshot of all cached storage strategies keyed by ID for O(1) batch lookups.
+    pub fn cached_strategies(&self) -> Arc<StrategyCacheMap> {
+        self.strategy_cache.load_full()
     }
 
     /// Loads effective [`SystemSettings`] from cache or DB, falling back to config defaults.

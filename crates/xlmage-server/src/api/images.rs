@@ -131,16 +131,11 @@ pub async fn list_images(
         Err(err) => return AppError::from_core(err, instance, trace_id).into_response(),
     };
 
-    let strategies = state
-        .repos
-        .storage_strategies
-        .list_all()
-        .await
-        .unwrap_or_default();
+    let strategies = state.cached_strategies();
     let base = &state.config.server.public_base_url;
     let mut items = Vec::with_capacity(page.items.len());
     for item in &page.items {
-        let strat = strategies.iter().find(|s| s.id == item.object.strategy_id);
+        let strat = strategies.get(&item.object.strategy_id);
         match to_image_summary_dto(base, strat, item) {
             Ok(dto) => items.push(dto),
             Err(err) => return AppError::from_core(err, instance, trace_id).into_response(),
@@ -213,25 +208,13 @@ pub async fn get_image(
         .list_by_object(item.object.id)
         .await
         .unwrap_or_default();
-    let album_db_ids = state
+    let album_short_ids = state
         .repos
         .albums
-        .list_album_ids_for_image(item.image.id)
+        .list_short_ids_for_image(item.image.id)
         .await
         .unwrap_or_default();
-    let mut album_short_ids = Vec::with_capacity(album_db_ids.len());
-    for aid in album_db_ids {
-        if let Ok(Some(alb)) = state.repos.albums.find_by_id(aid).await {
-            album_short_ids.push(alb.short_id);
-        }
-    }
-    let strategy = state
-        .repos
-        .storage_strategies
-        .find_by_id(item.object.strategy_id)
-        .await
-        .ok()
-        .flatten();
+    let strategy = state.cached_strategy(item.object.strategy_id);
 
     match to_image_detail_dto(
         &state.config.server.public_base_url,
@@ -362,13 +345,7 @@ pub async fn update_image(
         }
         Err(err) => return AppError::from_core(err, instance, trace_id).into_response(),
     };
-    let strategy = state
-        .repos
-        .storage_strategies
-        .find_by_id(item.object.strategy_id)
-        .await
-        .ok()
-        .flatten();
+    let strategy = state.cached_strategy(item.object.strategy_id);
     let variants = state
         .repos
         .image_variants

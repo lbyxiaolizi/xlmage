@@ -226,7 +226,7 @@ pub async fn setup_init(
     {
         return AppError::from_core(err, instance, trace_id).into_response();
     }
-    if let Err(err) = state.storage.reload_strategy(strategy.id).await {
+    if let Err(err) = state.reload_strategy_and_cache(strategy.id).await {
         return AppError::from_core(err, instance, trace_id).into_response();
     }
 

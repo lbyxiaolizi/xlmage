@@ -3,6 +3,8 @@
 //! Every endpoint enforces `UserRole::Admin` (and `Permission::Admin` when called with an API token)
 //! plus `X-CSRF-Token` on session-authenticated mutations.
 
+use std::collections::HashMap;
+
 use axum::Json;
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
@@ -305,22 +307,26 @@ pub async fn list_groups(
         Ok(list) => list,
         Err(err) => return AppError::from_core(err, instance, trace_id).into_response(),
     };
-    let mut out = Vec::with_capacity(groups.len());
-    for g in &groups {
-        let bindings = state
-            .repos
-            .role_groups
-            .list_bindings_for_group(g.id)
-            .await
-            .unwrap_or_default()
-            .into_iter()
-            .map(|b| GroupStrategyBindingDto {
+    let all_bindings = state
+        .repos
+        .role_groups
+        .list_all_bindings()
+        .await
+        .unwrap_or_default();
+    let mut bindings_by_group: HashMap<i64, Vec<GroupStrategyBindingDto>> = HashMap::new();
+    for b in all_bindings {
+        bindings_by_group
+            .entry(b.group_id)
+            .or_default()
+            .push(GroupStrategyBindingDto {
                 strategy_id: b.strategy_id,
                 priority: b.priority,
-            })
-            .collect();
-        out.push(to_role_group_dto(g, bindings));
+            });
     }
+    let out: Vec<_> = groups
+        .iter()
+        .map(|g| to_role_group_dto(g, bindings_by_group.remove(&g.id).unwrap_or_default()))
+        .collect();
     Json(ApiResponse::ok("ok", out)).into_response()
 }
 
@@ -627,7 +633,7 @@ pub async fn create_strategy(
         Err(err) => return AppError::from_core(err, instance, trace_id).into_response(),
     };
 
-    if let Err(err) = state.storage.reload_strategy(created.id).await {
+    if let Err(err) = state.reload_strategy_and_cache(created.id).await {
         return AppError::from_core(err, instance, trace_id).into_response();
     }
     state
@@ -720,7 +726,7 @@ pub async fn update_strategy(
         Err(err) => return AppError::from_core(err, instance, trace_id).into_response(),
     };
 
-    if let Err(err) = state.storage.reload_strategy(updated.id).await {
+    if let Err(err) = state.reload_strategy_and_cache(updated.id).await {
         return AppError::from_core(err, instance, trace_id).into_response();
     }
     state
@@ -755,6 +761,14 @@ pub async fn delete_strategy(
     match state.repos.storage_strategies.delete(id).await {
         Ok(true) => {
             state.storage.remove_strategy(id);
+            if let Err(err) = state.refresh_strategy_cache().await {
+                tracing::warn!(
+                    strategy_id = id,
+                    error = %err,
+                    "failed to refresh strategy cache after delete; evicting deleted entry"
+                );
+                state.evict_cached_strategy(id);
+            }
             state
                 .record_audit(
                     Some(admin.user.id),

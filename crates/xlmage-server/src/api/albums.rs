@@ -54,11 +54,18 @@ pub async fn list_albums(
         Err(err) => return AppError::from_core(err, instance, trace_id).into_response(),
     };
 
-    let mut items = Vec::with_capacity(page.items.len());
-    for album in &page.items {
-        let count = state.repos.albums.count_images(album.id).await.unwrap_or(0);
-        items.push(to_album_dto(album, count));
-    }
+    let album_ids: Vec<i64> = page.items.iter().map(|a| a.id).collect();
+    let counts = state
+        .repos
+        .albums
+        .count_images_batch(&album_ids)
+        .await
+        .unwrap_or_default();
+    let items = page
+        .items
+        .iter()
+        .map(|album| to_album_dto(album, counts.get(&album.id).copied().unwrap_or(0)))
+        .collect();
 
     Json(ApiResponse::ok(
         "ok",
@@ -291,16 +298,11 @@ pub async fn list_album_images(
         Err(err) => return AppError::from_core(err, instance, trace_id).into_response(),
     };
 
-    let strategies = state
-        .repos
-        .storage_strategies
-        .list_all()
-        .await
-        .unwrap_or_default();
+    let strategies = state.cached_strategies();
     let base = &state.config.server.public_base_url;
     let mut items = Vec::with_capacity(page.items.len());
     for item in &page.items {
-        let strat = strategies.iter().find(|s| s.id == item.object.strategy_id);
+        let strat = strategies.get(&item.object.strategy_id);
         match to_image_summary_dto(base, strat, item) {
             Ok(dto) => items.push(dto),
             Err(err) => return AppError::from_core(err, instance, trace_id).into_response(),

@@ -4,7 +4,6 @@
 //! filters `public` + `active` + unexpired rows in SQL with defense-in-depth re-checks
 //! in Rust, and emits sanitized [`PublicImageDto`] items only.
 
-use std::collections::HashMap;
 use std::str::FromStr;
 
 use axum::Json;
@@ -159,13 +158,7 @@ pub async fn list_public_images(
         Err(err) => return AppError::from_core(err, instance, trace_id).into_response(),
     };
 
-    let strategies = state
-        .repos
-        .storage_strategies
-        .list_all()
-        .await
-        .unwrap_or_default();
-    let strat_map: HashMap<i64, _> = strategies.iter().map(|s| (s.id, s)).collect();
+    let strategies = state.cached_strategies();
 
     // Defense-in-depth: re-verify public + active + unexpired strictly in Rust.
     let mut items = Vec::with_capacity(page.items.len());
@@ -178,7 +171,7 @@ pub async fn list_public_images(
         }
         match to_public_image_dto(
             &state.config.server.public_base_url,
-            strat_map.get(&it.object.strategy_id).copied(),
+            strategies.get(&it.object.strategy_id),
             &it,
         ) {
             Ok(dto) => items.push(dto),
